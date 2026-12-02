@@ -134,6 +134,7 @@ const COSMETIC_FACTIONS = {
     ponytail: 'any',
   },
   glasses: { none: 'any', goggles: 'any', shades: 'any', round: 'any' },
+  face: { classic: 'any', scar: 'any', freckles: 'any', stern: 'any' },
 };
 
 const DEFAULT_COSMETICS = {
@@ -198,6 +199,7 @@ function sanitizeCosmetics(c, team = 'ct', enforceTeam = true) {
       ? src.hairColor.toUpperCase()
       : '#2B2118',
     glasses: pickCosmetic('glasses', src.glasses, team, 'goggles', enforceTeam),
+    face: pickCosmetic('face', src.face, team, 'classic', enforceTeam),
   };
 }
 
