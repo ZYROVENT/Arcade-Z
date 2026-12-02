@@ -613,6 +613,25 @@ app.post('/api/auth/login', async (req, res) => {
   });
 });
 
+// Renueva un token caducado con el refresh token guardado en el cliente
+app.post('/api/auth/refresh', async (req, res) => {
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Supabase no configurado' });
+  const refreshToken = String(req.body?.refreshToken || '');
+  if (!refreshToken) return res.status(400).json({ error: 'Falta refreshToken' });
+
+  const { data, error } = await supabaseAdmin.auth.refreshSession({ refresh_token: refreshToken });
+  if (error || !data?.session?.access_token) {
+    return res.status(401).json({ error: 'Sesión vencida, vuelve a entrar' });
+  }
+
+  const info = await profileInfo(data.user.id);
+  res.json({
+    accessToken: data.session.access_token,
+    refreshToken: data.session.refresh_token,
+    ...info,
+  });
+});
+
 app.patch('/api/profile', async (req, res) => {
   const user = await verifyBearerUser(req);
   if (!user) return res.status(401).json({ error: 'Token inválido o no autenticado' });
