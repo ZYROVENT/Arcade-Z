@@ -159,6 +159,7 @@ function sanitizeCosmetics(c, team = 'ct', enforceTeam = true) {
     killEffect: pickCosmetic('killEffect', src.killEffect, team, DEFAULT_COSMETICS.killEffect, enforceTeam),
     shirt: pickCosmetic('shirt', src.shirt, team, DEFAULT_COSMETICS.shirt, enforceTeam),
     shirtColor,
+    vest: src.vest === false ? false : true,
   };
 }
 

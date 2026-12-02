@@ -33,7 +33,8 @@ begin
     'suit', coalesce(nullif(c ->> 'suit', ''), 'cobalt'),
     'killEffect', coalesce(nullif(c ->> 'killEffect', ''), 'default'),
     'shirt', coalesce(nullif(c ->> 'shirt', ''), 'plain'),
-    'shirtColor', upper(color)
+    'shirtColor', upper(color),
+    'vest', coalesce((c ->> 'vest')::boolean, true)
   );
   return new;
 end;
@@ -52,7 +53,8 @@ set cosmetics = (
     'suit', coalesce(nullif(cosmetics ->> 'suit', ''), 'cobalt'),
     'killEffect', coalesce(nullif(cosmetics ->> 'killEffect', ''), 'default'),
     'shirt', coalesce(nullif(cosmetics ->> 'shirt', ''), 'plain'),
-    'shirtColor', coalesce(nullif(cosmetics ->> 'shirtColor', ''), '#38BDF8')
+    'shirtColor', coalesce(nullif(cosmetics ->> 'shirtColor', ''), '#38BDF8'),
+    'vest', coalesce((cosmetics ->> 'vest')::boolean, true)
   )
 )
 where cosmetics is not null;
