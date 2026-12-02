@@ -112,6 +112,7 @@ const COSMETIC_FACTIONS = {
   },
   pants: { tactical: 'any', cargo: 'any', jeans: 'any', sweatpants: 'any' },
   gloves: { none: 'any', tactical: 'any', leather: 't', fingerless: 'any', riot: 'ct' },
+  outfit: { tactical: 'any', casual: 'any' },
 };
 
 const DEFAULT_COSMETICS = {
@@ -170,6 +171,7 @@ function sanitizeCosmetics(c, team = 'ct', enforceTeam = true) {
     glovesColor: /^#[0-9a-fA-F]{6}$/.test(typeof src.glovesColor === 'string' ? src.glovesColor : '')
       ? src.glovesColor.toUpperCase()
       : '#1F2937',
+    outfit: pickCosmetic('outfit', src.outfit, team, 'tactical', enforceTeam),
   };
 }
 
