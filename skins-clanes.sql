@@ -19,10 +19,7 @@ returns trigger
 language plpgsql
 as $$
 declare
-  c jsonb;
-  color text;
-  pcolor text;
-  gcolor text;
+    c jsonb; color text; pcolor text; gcolor text; hcolor text;
 begin
   c := case when jsonb_typeof(new.cosmetics) = 'object' then new.cosmetics else '{}'::jsonb end;
   color := coalesce(c ->> 'shirtColor', '#38BDF8');
@@ -37,6 +34,10 @@ begin
   if gcolor !~ '^#[0-9A-Fa-f]{6}$' then
     gcolor := '#1F2937';
   end if;
+  hcolor := coalesce(c ->> 'hairColor', '#2B2118');
+  if hcolor !~ '^#[0-9A-Fa-f]{6}$' then
+    hcolor := '#2B2118';
+  end if;
 
   new.cosmetics := jsonb_build_object(
     'helmet', coalesce(nullif(c ->> 'helmet', ''), 'tactical'),
@@ -49,7 +50,9 @@ begin
     'pantsColor', upper(pcolor),
     'gloves', coalesce(nullif(c ->> 'gloves', ''), 'tactical'),
     'glovesColor', upper(gcolor),
-    'outfit', coalesce(nullif(c ->> 'outfit', ''), 'tactical')
+    'outfit', coalesce(nullif(c ->> 'outfit', ''), 'tactical'),
+    'hair', coalesce(nullif(c ->> 'hair', ''), 'none'),
+    'hairColor', upper(hcolor)
   );
   return new;
 end;
@@ -74,7 +77,9 @@ set cosmetics = (
     'pantsColor', coalesce(nullif(cosmetics ->> 'pantsColor', ''), '#243447'),
     'gloves', coalesce(nullif(cosmetics ->> 'gloves', ''), 'tactical'),
     'glovesColor', coalesce(nullif(cosmetics ->> 'glovesColor', ''), '#1F2937'),
-    'outfit', coalesce(nullif(cosmetics ->> 'outfit', ''), 'tactical')
+    'outfit', coalesce(nullif(cosmetics ->> 'outfit', ''), 'tactical'),
+    'hair', coalesce(nullif(cosmetics ->> 'hair', ''), 'none'),
+    'hairColor', coalesce(nullif(cosmetics ->> 'hairColor', ''), '#2B2118')
   )
 )
 where cosmetics is not null;
