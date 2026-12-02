@@ -96,7 +96,20 @@ const COSMETIC_FACTIONS = {
   helmet: { tactical: 'any', specops: 'ct', exo: 'ct', beret: 't' },
   suit: { cobalt: 'ct', stealth: 't', cyber: 'any', gold_ops: 'ct', crimson: 't' },
   killEffect: { default: 'any', plasma: 'any', ember: 't', cyber: 'ct' },
-  shirt: { plain: 'any', stripes: 'any', camo: 'ct', punk: 't', number: 'any' },
+  shirt: {
+    plain: 'any',
+    stripes: 'any',
+    camo: 'ct',
+    punk: 't',
+    number: 'any',
+    plaid: 'any',
+    hazard: 'ct',
+    tie: 'ct',
+    skull: 't',
+    gradient: 'any',
+    jungle: 'ct',
+    retro: 'any',
+  },
 };
 
 const DEFAULT_COSMETICS = {
