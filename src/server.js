@@ -90,6 +90,23 @@ const WEAPON_MAX_DAMAGE = {
   c4: 260,
 };
 
+// Cosméticos válidos y su bando. Los exclusivos solo se aplican al equipo que
+// corresponde: policía (ct) o malandros (t).
+const COSMETIC_FACTIONS = {
+  helmet: { tactical: 'any', specops: 'ct', exo: 'ct', beret: 't' },
+  suit: { cobalt: 'ct', stealth: 't', cyber: 'any', gold_ops: 'ct', crimson: 't' },
+  killEffect: { default: 'any', plasma: 'any', ember: 't', cyber: 'ct' },
+  shirt: { plain: 'any', stripes: 'any', camo: 'ct', punk: 't', number: 'any' },
+};
+
+const DEFAULT_COSMETICS = {
+  helmet: 'tactical',
+  suit: 'cobalt',
+  killEffect: 'default',
+  shirt: 'plain',
+  shirtColor: '#38BDF8',
+};
+
 function clampNum(v, min, max, fallback = 0) {
   const n = Number(v);
   if (!Number.isFinite(n)) return fallback;
@@ -108,12 +125,27 @@ function sanitizeClanTag(v) {
   return tag.length >= 2 ? tag : null;
 }
 
-function sanitizeCosmetics(c) {
-  if (!c || typeof c !== 'object') return null;
+function pickCosmetic(slot, value, team, fallback, enforceTeam) {
+  const table = COSMETIC_FACTIONS[slot] || {};
+  const allowed = table[value];
+  if (!allowed) return fallback;
+  if (enforceTeam && allowed !== 'any' && allowed !== team) return fallback;
+  return value;
+}
+
+function sanitizeCosmetics(c, team = 'ct', enforceTeam = true) {
+  const src = c && typeof c === 'object' ? c : {};
+  const rawColor = typeof src.shirtColor === 'string' ? src.shirtColor : '';
+  const shirtColor = /^#[0-9a-fA-F]{6}$/.test(rawColor)
+    ? rawColor.toUpperCase()
+    : DEFAULT_COSMETICS.shirtColor;
+  const defaultSuit = team === 't' ? 'crimson' : 'cobalt';
   return {
-    helmet: sanitizeText(c.helmet, 20, 'tactical'),
-    suit: sanitizeText(c.suit, 20, 'cobalt'),
-    killEffect: sanitizeText(c.killEffect, 20, 'default'),
+    helmet: pickCosmetic('helmet', src.helmet, team, DEFAULT_COSMETICS.helmet, enforceTeam),
+    suit: pickCosmetic('suit', src.suit, team, defaultSuit, enforceTeam),
+    killEffect: pickCosmetic('killEffect', src.killEffect, team, DEFAULT_COSMETICS.killEffect, enforceTeam),
+    shirt: pickCosmetic('shirt', src.shirt, team, DEFAULT_COSMETICS.shirt, enforceTeam),
+    shirtColor,
   };
 }
 
@@ -319,6 +351,13 @@ function deleteRoom(roomId) {
   return true;
 }
 
+function getBearerToken(req) {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  return token || null;
+}
+
 async function verifyBearerUser(req) {
   if (!supabaseAdmin) return null;
   const authHeader = req.headers.authorization || '';
@@ -450,6 +489,150 @@ app.get('/api/me', async (req, res) => {
   // isAdmin: el cliente solo muestra el Editor de Mapas 3D a administradores
   return res.json({ profile: data, isAdmin: Boolean(data?.is_admin) });
 });
+
+// ----------------------------------------------------------------------------
+// CUENTAS: REGISTRO / LOGIN / PERFIL (la llave de servicio nunca sale al cliente)
+// ----------------------------------------------------------------------------
+async function profileInfo(userId) {
+  const { data } = await supabaseAdmin
+    .from('profiles')
+    .select('id, username, display_name, level, cash, xp, kills, deaths, wins, is_admin, cosmetics, loadout, owned_weapons, active_clan_id, clan_role, clan:clans(id, name, tag, color, faction)')
+    .eq('id', userId)
+    .single();
+  return { profile: data ?? null, isAdmin: Boolean(data?.is_admin) };
+}
+
+app.post('/api/auth/register', async (req, res) => {
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Supabase no configurado' });
+  if (!rateLimit(`register:${req.ip || 'x'}`, 5, 60_000)) {
+    return res.status(429).json({ error: 'Demasiados registros. Espera un minuto.' });
+  }
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+  const displayName = sanitizeText(req.body?.displayName, 20, 'Operador');
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+    return res.status(400).json({ error: 'Email inválido' });
+  }
+  if (password.length < 8) {
+    return res.status(400).json({ error: 'La contraseña debe tener al menos 8 caracteres' });
+  }
+
+  const { error: createErr } = await supabaseAdmin.auth.admin.createUser({
+    email,
+    password,
+    email_confirm: true,
+    user_metadata: { username: displayName, display_name: displayName },
+  });
+  if (createErr) return res.status(400).json({ error: createErr.message });
+
+  const { data: signIn, error: signErr } = await supabaseAdmin.auth.signInWithPassword({ email, password });
+  if (signErr || !signIn?.session) {
+    return res.status(400).json({ error: signErr?.message || 'No se pudo iniciar sesión' });
+  }
+  const info = await profileInfo(signIn.user.id);
+  res.status(201).json({
+    accessToken: signIn.session.access_token,
+    refreshToken: signIn.session.refresh_token,
+    ...info,
+  });
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Supabase no configurado' });
+  if (!rateLimit(`login:${req.ip || 'x'}`, 10, 60_000)) {
+    return res.status(429).json({ error: 'Demasiados intentos. Espera un minuto.' });
+  }
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+  if (!email || !password) return res.status(400).json({ error: 'Email y contraseña obligatorios' });
+
+  const { data: signIn, error } = await supabaseAdmin.auth.signInWithPassword({ email, password });
+  if (error || !signIn?.session) {
+    return res.status(401).json({ error: 'Email o contraseña incorrectos' });
+  }
+  const info = await profileInfo(signIn.user.id);
+  res.json({
+    accessToken: signIn.session.access_token,
+    refreshToken: signIn.session.refresh_token,
+    ...info,
+  });
+});
+
+app.patch('/api/profile', async (req, res) => {
+  const user = await verifyBearerUser(req);
+  if (!user) return res.status(401).json({ error: 'Token inválido o no autenticado' });
+
+  const body = req.body || {};
+  const patch = {};
+  if (typeof body.displayName === 'string') {
+    patch.display_name = sanitizeText(body.displayName, 20, 'Operador');
+  }
+  if (body.cosmetics && typeof body.cosmetics === 'object') {
+    // Se guarda cualquier cosmético conocido; el filtro por bando se aplica al
+    // entrar a la partida, porque el equipo puede cambiar.
+    patch.cosmetics = sanitizeCosmetics(body.cosmetics, 'ct', false);
+  }
+  if (body.loadout && typeof body.loadout === 'object') {
+    const pick = (id) => (VALID_WEAPONS.has(id) ? id : null);
+    const primary = pick(body.loadout.primary);
+    const secondary = pick(body.loadout.secondary);
+    const melee = pick(body.loadout.melee);
+    patch.loadout = {
+      primary: primary || 'rifle',
+      secondary: secondary || 'usp',
+      melee: melee || 'combat_knife',
+    };
+  }
+
+  if (Object.keys(patch).length === 0) {
+    return res.status(400).json({ error: 'Nada que actualizar' });
+  }
+
+  const { error } = await supabaseAdmin.from('profiles').update(patch).eq('id', user.id);
+  if (error) return res.status(400).json({ error: error.message });
+
+  const info = await profileInfo(user.id);
+  res.json(info);
+});
+
+// ----------------------------------------------------------------------------
+// CLANES: INVITACIONES (no hay lista pública para unirse)
+// ----------------------------------------------------------------------------
+app.get('/api/clans/invites', async (req, res) => {
+  const user = await verifyBearerUser(req);
+  if (!user) return res.status(401).json({ error: 'Token inválido o no autenticado' });
+  if (!supabaseAdmin) return res.json({ invites: [] });
+
+  const { data, error } = await supabaseAdmin
+    .from('clan_invites')
+    .select('id, clan_id, status, created_at, clan:clans(id, name, tag, color, faction)')
+    .eq('user_id', user.id)
+    .eq('status', 'pending')
+    .order('created_at', { ascending: false });
+  if (error) return res.status(500).json({ error: error.message });
+  return res.json({ invites: data || [] });
+});
+
+async function resolveClanInvite(req, res, rpcName) {
+  const user = await verifyBearerUser(req);
+  if (!user) return res.status(401).json({ error: 'Token inválido o no autenticado' });
+  const token = getBearerToken(req);
+  const inviteId = String(req.body?.inviteId || '');
+  if (!inviteId) return res.status(400).json({ error: 'Invitación no indicada' });
+
+  // Cliente con el JWT del jugador: las RPC usan auth.uid() para validar dueño
+  const userClient = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+    global: { headers: { Authorization: `Bearer ${token}` } },
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  const { error } = await userClient.rpc(rpcName, { p_invite_id: inviteId });
+  if (error) return res.status(400).json({ error: error.message });
+  const info = await profileInfo(user.id);
+  return res.json(info);
+}
+
+app.post('/api/clans/invites/accept', (req, res) => resolveClanInvite(req, res, 'accept_clan_invite'));
+app.post('/api/clans/invites/decline', (req, res) => resolveClanInvite(req, res, 'decline_clan_invite'));
 
 // ----------------------------------------------------------------------------
 // WEBSOCKET MULTIJUGADOR AUTORITATIVO
@@ -638,7 +821,7 @@ wss.on('connection', (ws, req) => {
         heistCash: 0,
         heistsCompleted: 0,
         vehicleId: null,
-        cosmetics: sanitizeCosmetics(msg.cosmetics),
+        cosmetics: sanitizeCosmetics(msg.cosmetics, team),
         lastShotMs: 0,
         respawnAtMs: 0,
         nextHeistAtMs: 0,
@@ -891,7 +1074,52 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
-    // 6. CHAT EN SALA
+    // 6. CAMBIO DE SKIN EN VIVO (se comparte con el resto de la sala)
+    if (msg.type === 'set_cosmetics') {
+      player.cosmetics = sanitizeCosmetics(msg.cosmetics, player.team);
+      broadcastRoom(room, {
+        type: 'player_cosmetics',
+        clientId,
+        cosmetics: player.cosmetics,
+      });
+      return;
+    }
+
+    // 7. INVITAR A UN CLAN DENTRO DE LA PARTIDA
+    if (msg.type === 'clan_invite') {
+      if (!supabaseAdmin || !player.clanId || !player.userId) {
+        sendTo(ws, { type: 'clan_invite_failed', message: 'Necesitas iniciar sesión y pertenecer a un clan.' });
+        return;
+      }
+      if (!rateLimit(`claninv:${clientId}`, 6, 60_000)) return;
+      const target = room.players.get(String(msg.targetClientId || ''));
+      if (!target || target.userId === player.userId) return;
+      if (!target.userId) {
+        sendTo(ws, { type: 'clan_invite_failed', message: 'Ese jugador no tiene cuenta iniciada.' });
+        return;
+      }
+      const { data, error } = await supabaseAdmin.rpc('create_clan_invite', {
+        p_clan_id: player.clanId,
+        p_user_id: target.userId,
+        p_invited_by: player.userId,
+        p_match_ref: room.id,
+      });
+      if (error) {
+        sendTo(ws, { type: 'clan_invite_failed', message: error.message });
+        return;
+      }
+      sendTo(room.sockets.get(target.clientId), {
+        type: 'clan_invited',
+        inviteId: data?.id ?? null,
+        clanId: player.clanId,
+        clanTag: player.clanTag,
+        fromName: player.name,
+      });
+      sendTo(ws, { type: 'clan_invite_sent', toName: target.name });
+      return;
+    }
+
+    // 8. CHAT EN SALA
     if (msg.type === 'chat') {
       if (!rateLimit(`chat:${clientId}`, CHAT_MAX_IN_WINDOW, CHAT_WINDOW_MS)) return;
       const text = sanitizeText(msg.text, 140, '');
