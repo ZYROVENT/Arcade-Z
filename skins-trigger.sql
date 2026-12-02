@@ -61,7 +61,9 @@ begin
     'hair',        coalesce(nullif(src ->> 'hair', ''), 'none'),
     'hairColor',   upper(hcolor),
     'glasses',     coalesce(nullif(src ->> 'glasses', ''), 'goggles'),
-    'face',        coalesce(nullif(src ->> 'face', ''), 'classic')
+    'face',        coalesce(nullif(src ->> 'face', ''), 'classic'),
+    'mask',        coalesce(nullif(src ->> 'mask', ''), 'none'),
+    'beard',       coalesce(nullif(src ->> 'beard', ''), 'none')
   );
 end;
 $$;

@@ -118,8 +118,17 @@ const COSMETIC_FACTIONS = {
     gradient: 'any',
     jungle: 'ct',
     retro: 'any',
+    jersey: 'ct',
+    checker: 'any',
   },
-  pants: { tactical: 'any', cargo: 'any', jeans: 'any', sweatpants: 'any' },
+  pants: {
+    tactical: 'any',
+    cargo: 'any',
+    jeans: 'any',
+    sweatpants: 'any',
+    baggy: 'any',
+    ripped: 'any',
+  },
   gloves: { none: 'any', tactical: 'any', leather: 't', fingerless: 'any', riot: 'ct' },
   outfit: { tactical: 'any', casual: 'any' },
   hair: {
@@ -132,7 +141,12 @@ const COSMETIC_FACTIONS = {
     bun: 'any',
     afro: 'any',
     ponytail: 'any',
+    wavy: 'any',
+    undercut: 'any',
+    long_man: 'any',
   },
+  mask: { none: 'any', balaclava: 'any', halfmask: 'any' },
+  beard: { none: 'any', stubble: 'any', goatee: 'any', full: 'any' },
   glasses: { none: 'any', goggles: 'any', shades: 'any', round: 'any' },
   face: { classic: 'any', scar: 'any', freckles: 'any', stern: 'any' },
 };
@@ -200,6 +214,8 @@ function sanitizeCosmetics(c, team = 'ct', enforceTeam = true) {
       : '#2B2118',
     glasses: pickCosmetic('glasses', src.glasses, team, 'goggles', enforceTeam),
     face: pickCosmetic('face', src.face, team, 'classic', enforceTeam),
+    mask: pickCosmetic('mask', src.mask, team, 'none', enforceTeam),
+    beard: pickCosmetic('beard', src.beard, team, 'none', enforceTeam),
   };
 }
 
