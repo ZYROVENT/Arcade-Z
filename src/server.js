@@ -110,6 +110,8 @@ const COSMETIC_FACTIONS = {
     jungle: 'ct',
     retro: 'any',
   },
+  pants: { tactical: 'any', cargo: 'any', jeans: 'any', sweatpants: 'any' },
+  gloves: { none: 'any', tactical: 'any', leather: 't', fingerless: 'any', riot: 'ct' },
 };
 
 const DEFAULT_COSMETICS = {
@@ -160,6 +162,14 @@ function sanitizeCosmetics(c, team = 'ct', enforceTeam = true) {
     shirt: pickCosmetic('shirt', src.shirt, team, DEFAULT_COSMETICS.shirt, enforceTeam),
     shirtColor,
     vest: src.vest === false ? false : true,
+    pants: pickCosmetic('pants', src.pants, team, 'tactical', enforceTeam),
+    pantsColor: /^#[0-9a-fA-F]{6}$/.test(typeof src.pantsColor === 'string' ? src.pantsColor : '')
+      ? src.pantsColor.toUpperCase()
+      : '#243447',
+    gloves: pickCosmetic('gloves', src.gloves, team, 'tactical', enforceTeam),
+    glovesColor: /^#[0-9a-fA-F]{6}$/.test(typeof src.glovesColor === 'string' ? src.glovesColor : '')
+      ? src.glovesColor.toUpperCase()
+      : '#1F2937',
   };
 }
 

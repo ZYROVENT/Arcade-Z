@@ -21,11 +21,21 @@ as $$
 declare
   c jsonb;
   color text;
+  pcolor text;
+  gcolor text;
 begin
   c := case when jsonb_typeof(new.cosmetics) = 'object' then new.cosmetics else '{}'::jsonb end;
   color := coalesce(c ->> 'shirtColor', '#38BDF8');
   if color !~ '^#[0-9A-Fa-f]{6}$' then
     color := '#38BDF8';
+  end if;
+  pcolor := coalesce(c ->> 'pantsColor', '#243447');
+  if pcolor !~ '^#[0-9A-Fa-f]{6}$' then
+    pcolor := '#243447';
+  end if;
+  gcolor := coalesce(c ->> 'glovesColor', '#1F2937');
+  if gcolor !~ '^#[0-9A-Fa-f]{6}$' then
+    gcolor := '#1F2937';
   end if;
 
   new.cosmetics := jsonb_build_object(
@@ -34,7 +44,11 @@ begin
     'killEffect', coalesce(nullif(c ->> 'killEffect', ''), 'default'),
     'shirt', coalesce(nullif(c ->> 'shirt', ''), 'plain'),
     'shirtColor', upper(color),
-    'vest', coalesce((c ->> 'vest')::boolean, true)
+    'vest', coalesce((c ->> 'vest')::boolean, true),
+    'pants', coalesce(nullif(c ->> 'pants', ''), 'tactical'),
+    'pantsColor', upper(pcolor),
+    'gloves', coalesce(nullif(c ->> 'gloves', ''), 'tactical'),
+    'glovesColor', upper(gcolor)
   );
   return new;
 end;
@@ -54,7 +68,11 @@ set cosmetics = (
     'killEffect', coalesce(nullif(cosmetics ->> 'killEffect', ''), 'default'),
     'shirt', coalesce(nullif(cosmetics ->> 'shirt', ''), 'plain'),
     'shirtColor', coalesce(nullif(cosmetics ->> 'shirtColor', ''), '#38BDF8'),
-    'vest', coalesce((cosmetics ->> 'vest')::boolean, true)
+    'vest', coalesce((cosmetics ->> 'vest')::boolean, true),
+    'pants', coalesce(nullif(cosmetics ->> 'pants', ''), 'tactical'),
+    'pantsColor', coalesce(nullif(cosmetics ->> 'pantsColor', ''), '#243447'),
+    'gloves', coalesce(nullif(cosmetics ->> 'gloves', ''), 'tactical'),
+    'glovesColor', coalesce(nullif(cosmetics ->> 'glovesColor', ''), '#1F2937')
   )
 )
 where cosmetics is not null;
