@@ -52,7 +52,8 @@ begin
     'glovesColor', upper(gcolor),
     'outfit', coalesce(nullif(c ->> 'outfit', ''), 'tactical'),
     'hair', coalesce(nullif(c ->> 'hair', ''), 'none'),
-    'hairColor', upper(hcolor)
+    'hairColor', upper(hcolor),
+    'glasses', coalesce(nullif(c ->> 'glasses', ''), 'goggles')
   );
   return new;
 end;
@@ -79,7 +80,8 @@ set cosmetics = (
     'glovesColor', coalesce(nullif(cosmetics ->> 'glovesColor', ''), '#1F2937'),
     'outfit', coalesce(nullif(cosmetics ->> 'outfit', ''), 'tactical'),
     'hair', coalesce(nullif(cosmetics ->> 'hair', ''), 'none'),
-    'hairColor', coalesce(nullif(cosmetics ->> 'hairColor', ''), '#2B2118')
+    'hairColor', coalesce(nullif(cosmetics ->> 'hairColor', ''), '#2B2118'),
+    'glasses', coalesce(nullif(cosmetics ->> 'glasses', ''), 'goggles')
   )
 )
 where cosmetics is not null;

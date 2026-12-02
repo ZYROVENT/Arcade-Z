@@ -93,7 +93,16 @@ const WEAPON_MAX_DAMAGE = {
 // Cosméticos válidos y su bando. Los exclusivos solo se aplican al equipo que
 // corresponde: policía (ct) o malandros (t).
 const COSMETIC_FACTIONS = {
-  helmet: { tactical: 'any', specops: 'ct', exo: 'ct', beret: 't', cap: 'ct', beanie: 'any', bandana: 'any' },
+  helmet: {
+    tactical: 'any',
+    specops: 'ct',
+    exo: 'ct',
+    beret: 't',
+    cap: 'ct',
+    beanie: 'any',
+    bandana: 'any',
+    none: 'any',
+  },
   suit: { cobalt: 'ct', stealth: 't', cyber: 'any', gold_ops: 'ct', crimson: 't' },
   killEffect: { default: 'any', plasma: 'any', ember: 't', cyber: 'ct' },
   shirt: {
@@ -113,7 +122,18 @@ const COSMETIC_FACTIONS = {
   pants: { tactical: 'any', cargo: 'any', jeans: 'any', sweatpants: 'any' },
   gloves: { none: 'any', tactical: 'any', leather: 't', fingerless: 'any', riot: 'ct' },
   outfit: { tactical: 'any', casual: 'any' },
-  hair: { none: 'any', buzz: 'any', short: 'any', long: 'any', mohawk: 'any', bun: 'any' },
+  hair: {
+    none: 'any',
+    buzz: 'any',
+    short: 'any',
+    fade: 'any',
+    long: 'any',
+    mohawk: 'any',
+    bun: 'any',
+    afro: 'any',
+    ponytail: 'any',
+  },
+  glasses: { none: 'any', goggles: 'any', shades: 'any', round: 'any' },
 };
 
 const DEFAULT_COSMETICS = {
@@ -177,6 +197,7 @@ function sanitizeCosmetics(c, team = 'ct', enforceTeam = true) {
     hairColor: /^#[0-9a-fA-F]{6}$/.test(typeof src.hairColor === 'string' ? src.hairColor : '')
       ? src.hairColor.toUpperCase()
       : '#2B2118',
+    glasses: pickCosmetic('glasses', src.glasses, team, 'goggles', enforceTeam),
   };
 }
 
@@ -219,8 +240,9 @@ app.use(
       if (!origin) return cb(null, true);
       return cb(null, ALLOWED_ORIGINS.includes(origin));
     },
-    methods: ['GET', 'POST', 'OPTIONS'],
+    methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization'],
+    optionsSuccessStatus: 204,
   })
 );
 
