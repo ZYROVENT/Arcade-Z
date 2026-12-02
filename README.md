@@ -8,11 +8,11 @@ Este paquete contiene el servidor WebSocket autoritativo y el esquema SQL comple
 
 1. Crea un proyecto gratuito en **Supabase** (`https://supabase.com`).
 2. Ve a **SQL Editor -> New query**.
-3. Pega todo el contenido de **`supabase/schema.sql`** y pulsa **Run**.
+3. Pega todo el contenido de **`justice-rivals.sql`** (raíz del proyecto) y pulsa **Run**.
    Esto crea automáticamente:
    - `profiles` (cuentas de usuario vinculadas a `auth.users`, dinero, nivel, XP, kills, armas, cosméticos y clan activo)
    - `clans`, `clan_members`, `clan_bank_logs` (con los 4 clanes oficiales precargados: `SWAT`, `SIND`, `APEX`, `AERO`)
-   - `custom_maps` (mapas públicos y privados del Editor 3D)
+   - `custom_maps` (mapas del Editor 3D; solo las cuentas con `profiles.is_admin = true` pueden crearlos o editarlos)
    - `game_rooms`, `match_history`, `match_players`
    - Políticas **RLS** seguras y funciones **RPC** (`create_clan`, `join_clan`, `leave_clan`, `deposit_clan_cash`, `purchase_weapon`, `record_player_match`).
 

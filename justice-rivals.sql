@@ -1,14 +1,22 @@
 -- ============================================================================
--- JUSTICE RIVALS 3D / KESTREL PROTOCOL — SUPABASE POSTGRESQL SCHEMA
+-- JUSTICE RIVALS 3D / KESTREL PROTOCOL — SUPABASE POSTGRESQL SCHEMA v2
 -- Pega y ejecuta este script completo en: Supabase -> SQL Editor -> Run
--- Incluye: Cuentas/Perfiles, Clanes, Banco del Clan, Armas/Cosméticos,
---          Mapas del Editor 3D, Historial de Partidas, Salas en Vivo, RLS y RPCs.
+--
+-- v2 (blindado):
+--   * profiles.is_admin  -> el Editor de Mapas 3D solo se habilita a admins
+--   * El cliente YA NO puede escribir cash/xp/level/kills/best_score
+--     (permisos por columna, no solo RLS)
+--   * purchase_weapon calcula el precio en el servidor (antes lo enviaba el cliente)
+--   * deposit_clan_cash ya NO es ejecutable por clientes (solo service_role)
+--   * custom_maps: crear/editar/borrar mapas requiere is_admin
+--   * create_clan: un clan por líder + etiquetas normalizadas
+--   * Se puede re-ejecutar sin romper nada (idempotente)
 -- ============================================================================
 
 create extension if not exists pgcrypto;
 
 -- ----------------------------------------------------------------------------
--- 1. CLANES (se crea primero porque profiles referencia active_clan_id)
+-- 1. CLANES
 -- ----------------------------------------------------------------------------
 create table if not exists public.clans (
   id text primary key default ('clan_' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 12)),
@@ -24,17 +32,19 @@ create table if not exists public.clans (
   created_at timestamptz not null default now()
 );
 
--- Semilla de los 4 clanes oficiales del juego
+-- Un solo clan liderado por usuario (evita farmear los 5.000 de banco inicial)
+create unique index if not exists uq_clans_owner on public.clans (owner_id) where owner_id is not null;
+
 insert into public.clans (id, name, tag, color, faction, members_count, bank_cash, wins, is_official)
 values
-  ('clan_swat', 'Fuerza SWAT Alfa', 'SWAT', '#38BDF8', 'ct', 14, 185000, 42, true),
-  ('clan_sind', 'Sindicato Dorado', 'SIND', '#F43F5E', 't', 16, 240000, 49, true),
-  ('clan_apex', 'Lobos de Ciudad', 'APEX', '#F59E0B', 'any', 11, 132000, 31, true),
-  ('clan_vortex', 'Escuadrón Aéreo', 'AERO', '#22D3EE', 'ct', 9, 98000, 24, true)
+  ('clan_swat',   'Fuerza SWAT Alfa',  'SWAT', '#38BDF8', 'ct',  14, 185000, 42, true),
+  ('clan_sind',   'Sindicato Dorado',  'SIND', '#F43F5E', 't',   16, 240000, 49, true),
+  ('clan_apex',   'Lobos de Ciudad',   'APEX', '#F59E0B', 'any', 11, 132000, 31, true),
+  ('clan_vortex', 'Escuadrón Aéreo',   'AERO', '#22D3EE', 'ct',   9,  98000, 24, true)
 on conflict (id) do nothing;
 
 -- ----------------------------------------------------------------------------
--- 2. CUENTAS DE JUGADOR (PERFILES, ECONOMÍA, STATS, ARMAS Y COSMÉTICOS)
+-- 2. CUENTAS DE JUGADOR
 -- ----------------------------------------------------------------------------
 create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
@@ -55,16 +65,31 @@ create table if not exists public.profiles (
   cosmetics jsonb not null default '{"helmet":"tactical","suit":"cobalt","killEffect":"default"}'::jsonb,
   active_clan_id text references public.clans(id) on delete set null,
   clan_role text not null default 'member' check (clan_role in ('leader', 'officer', 'member')),
+  is_admin boolean not null default false,
   last_seen_at timestamptz not null default now(),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
 
+-- Migración para bases ya creadas con la v1
+alter table public.profiles add column if not exists is_admin boolean not null default false;
+
 create index if not exists idx_profiles_best_score on public.profiles (best_score desc);
 create index if not exists idx_profiles_kills on public.profiles (kills desc);
 create index if not exists idx_profiles_clan on public.profiles (active_clan_id);
 
--- Crear perfil automáticamente al registrarse un usuario en Supabase Auth
+-- ¿La cuenta es administrador? (lo usa el cliente para mostrar el Editor de Mapas)
+create or replace function public.is_admin(p_uid uuid default auth.uid())
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select coalesce((select p.is_admin from public.profiles p where p.id = p_uid), false);
+$$;
+
+-- Crear perfil automáticamente al registrarse
 create or replace function public.handle_new_user()
 returns trigger
 language plpgsql
@@ -103,7 +128,6 @@ create trigger on_auth_user_created
   after insert on auth.users
   for each row execute function public.handle_new_user();
 
--- Actualizar updated_at automáticamente
 create or replace function public.set_updated_at()
 returns trigger
 language plpgsql
@@ -120,7 +144,7 @@ create trigger trg_profiles_updated_at
   for each row execute function public.set_updated_at();
 
 -- ----------------------------------------------------------------------------
--- 3. MIEMBROS Y REGISTRO DE BANCO DEL CLAN
+-- 3. MIEMBROS Y BANCO DEL CLAN
 -- ----------------------------------------------------------------------------
 create table if not exists public.clan_members (
   clan_id text not null references public.clans(id) on delete cascade,
@@ -144,7 +168,39 @@ create table if not exists public.clan_bank_logs (
 create index if not exists idx_clan_bank_logs_clan on public.clan_bank_logs (clan_id, created_at desc);
 
 -- ----------------------------------------------------------------------------
--- 4. MAPAS PERSONALIZADOS DEL EDITOR 3D
+-- 4. TIENDA DE ARMAS (el precio vive en la base, no lo manda el cliente)
+-- ----------------------------------------------------------------------------
+create table if not exists public.shop_weapons (
+  id text primary key,
+  price bigint not null check (price >= 0),
+  category text not null default 'primary' check (category in ('primary', 'secondary', 'melee', 'throwable'))
+);
+
+insert into public.shop_weapons (id, price, category) values
+  ('rifle',        1200, 'primary'),
+  ('m4a1',         2400, 'primary'),
+  ('smg',           900, 'primary'),
+  ('p90',          2600, 'primary'),
+  ('shotgun',      1800, 'primary'),
+  ('sniper',       4500, 'primary'),
+  ('minigun',      9000, 'primary'),
+  ('rpg',         12000, 'primary'),
+  ('glock',         300, 'secondary'),
+  ('usp',           350, 'secondary'),
+  ('pistol',        900, 'secondary'),
+  ('duals',        1100, 'secondary'),
+  ('combat_knife',  250, 'melee'),
+  ('karambit',     3500, 'melee'),
+  ('butterfly',    4200, 'melee'),
+  ('pan',           700, 'melee'),
+  ('axe',          1000, 'melee'),
+  ('knife',         800, 'melee'),
+  ('grenade',       600, 'throwable'),
+  ('c4',           1500, 'throwable')
+on conflict (id) do nothing;
+
+-- ----------------------------------------------------------------------------
+-- 5. MAPAS DEL EDITOR 3D (solo administradores pueden publicar)
 -- ----------------------------------------------------------------------------
 create table if not exists public.custom_maps (
   id uuid primary key default gen_random_uuid(),
@@ -170,7 +226,7 @@ create trigger trg_custom_maps_updated_at
   for each row execute function public.set_updated_at();
 
 -- ----------------------------------------------------------------------------
--- 5. SALAS EN VIVO (RENDER SERVER) E HISTORIAL DE PARTIDAS
+-- 6. SALAS EN VIVO E HISTORIAL DE PARTIDAS
 -- ----------------------------------------------------------------------------
 create table if not exists public.game_rooms (
   id text primary key,
@@ -211,7 +267,7 @@ create table if not exists public.match_players (
 );
 
 -- ----------------------------------------------------------------------------
--- 6. ROW LEVEL SECURITY (RLS)
+-- 7. ROW LEVEL SECURITY
 -- ----------------------------------------------------------------------------
 alter table public.clans enable row level security;
 alter table public.profiles enable row level security;
@@ -221,58 +277,103 @@ alter table public.custom_maps enable row level security;
 alter table public.game_rooms enable row level security;
 alter table public.match_history enable row level security;
 alter table public.match_players enable row level security;
+alter table public.shop_weapons enable row level security;
 
--- Clanes: lectura pública; creación y cambios controlados por RPC
-create policy "clans_public_read" on public.clans
-  for select using (true);
+-- --- Clanes / miembros / banco: lectura pública, escritura solo por RPC ---
+drop policy if exists "clans_public_read" on public.clans;
+create policy "clans_public_read" on public.clans for select using (true);
 
-create policy "clan_members_public_read" on public.clan_members
-  for select using (true);
+drop policy if exists "clan_members_public_read" on public.clan_members;
+create policy "clan_members_public_read" on public.clan_members for select using (true);
 
-create policy "clan_bank_logs_public_read" on public.clan_bank_logs
-  for select using (true);
+drop policy if exists "clan_bank_logs_public_read" on public.clan_bank_logs;
+create policy "clan_bank_logs_public_read" on public.clan_bank_logs for select using (true);
 
--- Perfiles: cualquiera autenticado o invitado puede leer ranking; cada usuario solo edita su loadout/cosméticos/nombre
-create policy "profiles_public_read" on public.profiles
-  for select using (true);
+-- --- Perfiles: lectura pública (ranking). La escritura se limita POR COLUMNA
+--     más abajo: el usuario solo puede cambiar display_name, username,
+--     loadout y cosmetics. cash/xp/level/kills/best_score los toca el servidor.
+drop policy if exists "profiles_public_read" on public.profiles;
+create policy "profiles_public_read" on public.profiles for select using (true);
 
+drop policy if exists "profiles_self_update" on public.profiles;
 create policy "profiles_self_update" on public.profiles
   for update to authenticated
   using (auth.uid() = id)
   with check (auth.uid() = id);
 
--- Mapas del editor 3D: públicos visibles por todos, propios editables por el autor
+-- --- Mapas 3D: lectura pública de los públicos, edición SOLO ADMIN ---
+drop policy if exists "custom_maps_read" on public.custom_maps;
 create policy "custom_maps_read" on public.custom_maps
-  for select using (is_public = true or auth.uid() = author_id);
+  for select using (is_public = true or auth.uid() = author_id or public.is_admin());
 
-create policy "custom_maps_insert_own" on public.custom_maps
+drop policy if exists "custom_maps_insert_own" on public.custom_maps;
+drop policy if exists "custom_maps_update_own" on public.custom_maps;
+drop policy if exists "custom_maps_delete_own" on public.custom_maps;
+drop policy if exists "custom_maps_insert_admin" on public.custom_maps;
+drop policy if exists "custom_maps_update_admin" on public.custom_maps;
+drop policy if exists "custom_maps_delete_admin" on public.custom_maps;
+
+create policy "custom_maps_insert_admin" on public.custom_maps
   for insert to authenticated
-  with check (auth.uid() = author_id);
+  with check (public.is_admin() and auth.uid() = author_id);
 
-create policy "custom_maps_update_own" on public.custom_maps
+create policy "custom_maps_update_admin" on public.custom_maps
   for update to authenticated
-  using (auth.uid() = author_id)
-  with check (auth.uid() = author_id);
+  using (public.is_admin())
+  with check (public.is_admin());
 
-create policy "custom_maps_delete_own" on public.custom_maps
+create policy "custom_maps_delete_admin" on public.custom_maps
   for delete to authenticated
-  using (auth.uid() = author_id);
+  using (public.is_admin());
 
--- Salas en vivo e historial: lectura pública, escritura exclusiva del servidor Render (service_role)
-create policy "game_rooms_public_read" on public.game_rooms
-  for select using (true);
+-- --- Salas e historial: lectura pública, escritura solo service_role ---
+drop policy if exists "game_rooms_public_read" on public.game_rooms;
+create policy "game_rooms_public_read" on public.game_rooms for select using (true);
 
-create policy "match_history_public_read" on public.match_history
-  for select using (true);
+drop policy if exists "match_history_public_read" on public.match_history;
+create policy "match_history_public_read" on public.match_history for select using (true);
 
-create policy "match_players_public_read" on public.match_players
-  for select using (true);
+drop policy if exists "match_players_public_read" on public.match_players;
+create policy "match_players_public_read" on public.match_players for select using (true);
+
+drop policy if exists "shop_weapons_public_read" on public.shop_weapons;
+create policy "shop_weapons_public_read" on public.shop_weapons for select using (true);
 
 -- ----------------------------------------------------------------------------
--- 7. FUNCIONES RPC ATÓMICAS (CLANES, TIENDA Y PARTIDAS)
+-- 8. PERMISOS (aquí se cierra el agujero de economía/estadísticas)
+-- ----------------------------------------------------------------------------
+revoke all on public.clans from anon, authenticated;
+revoke all on public.profiles from anon, authenticated;
+revoke all on public.clan_members from anon, authenticated;
+revoke all on public.clan_bank_logs from anon, authenticated;
+revoke all on public.custom_maps from anon, authenticated;
+revoke all on public.game_rooms from anon, authenticated;
+revoke all on public.match_history from anon, authenticated;
+revoke all on public.match_players from anon, authenticated;
+revoke all on public.shop_weapons from anon, authenticated;
+
+grant select on public.clans to anon, authenticated;
+grant select on public.clan_members to anon, authenticated;
+grant select on public.clan_bank_logs to anon, authenticated;
+grant select on public.shop_weapons to anon, authenticated;
+grant select on public.game_rooms to anon, authenticated;
+grant select on public.match_history to anon, authenticated;
+grant select on public.match_players to anon, authenticated;
+
+-- Perfiles: solo estas columnas son escribibles por el jugador
+grant select on public.profiles to anon, authenticated;
+grant update (display_name, username, loadout, cosmetics) on public.profiles to authenticated;
+
+-- Mapas: lectura para todos (el RLS filtra privados); escribir exige is_admin
+grant select on public.custom_maps to anon, authenticated;
+grant insert, update, delete on public.custom_maps to authenticated;
+
+-- ----------------------------------------------------------------------------
+-- 9. RPC
 -- ----------------------------------------------------------------------------
 
--- Crear un clan nuevo y asignar al creador como líder
+-- Crear un clan nuevo (máximo uno liderado por usuario)
+drop function if exists public.create_clan(text, text, text, text);
 create or replace function public.create_clan(
   p_name text,
   p_tag text,
@@ -294,10 +395,17 @@ begin
     raise exception 'Debes iniciar sesión para crear un clan';
   end if;
 
+  if exists (select 1 from public.clans where owner_id = uid) then
+    raise exception 'Ya lideras un clan';
+  end if;
+
   clean_tag := upper(regexp_replace(coalesce(p_tag, ''), '[^A-Za-z0-9]', '', 'g'));
   clean_tag := substr(clean_tag, 1, 4);
   if char_length(clean_tag) < 2 then
     raise exception 'La etiqueta del clan debe tener 2 a 4 caracteres';
+  end if;
+  if exists (select 1 from public.clans where tag = clean_tag) then
+    raise exception 'Esa etiqueta de clan ya está en uso';
   end if;
 
   clean_name := substr(trim(coalesce(p_name, '')), 1, 32);
@@ -305,7 +413,6 @@ begin
     raise exception 'El nombre del clan es muy corto';
   end if;
 
-  -- Salir del clan anterior si pertenecía a uno
   perform public.leave_clan();
 
   insert into public.clans (name, tag, color, faction, owner_id, members_count, bank_cash)
@@ -341,12 +448,27 @@ set search_path = public
 as $$
 declare
   uid uuid := auth.uid();
+  already_in boolean;
+  v_max integer;
+  v_count bigint;
 begin
   if uid is null then
     raise exception 'Debes iniciar sesión para unirte a un clan';
   end if;
   if not exists (select 1 from public.clans where id = p_clan_id) then
     raise exception 'Clan no encontrado';
+  end if;
+
+  select exists (
+    select 1 from public.clan_members where user_id = uid and clan_id = p_clan_id
+  ) into already_in;
+  if already_in then
+    return;
+  end if;
+
+  select members_count into v_count from public.clans where id = p_clan_id;
+  if v_count >= 100 then
+    raise exception 'El clan está lleno';
   end if;
 
   perform public.leave_clan();
@@ -365,7 +487,7 @@ begin
 end;
 $$;
 
--- Salir del clan actual
+-- Salir del clan actual (transfiere el liderazgo o borra el clan vacío)
 create or replace function public.leave_clan()
 returns void
 language plpgsql
@@ -375,6 +497,7 @@ as $$
 declare
   uid uuid := auth.uid();
   prev_clan text;
+  heir uuid;
 begin
   if uid is null then
     return;
@@ -390,13 +513,35 @@ begin
     where id = prev_clan;
   end if;
 
+  -- Si lideraba el clan: pasar el mando o eliminarlo si quedó vacío
+  if prev_clan is not null and exists (
+    select 1 from public.clans where id = prev_clan and owner_id = uid
+  ) then
+    select user_id into heir
+    from public.clan_members
+    where clan_id = prev_clan
+    order by joined_at asc
+    limit 1;
+
+    if heir is null then
+      delete from public.clans where id = prev_clan and owner_id = uid;
+    else
+      update public.clans set owner_id = heir where id = prev_clan and owner_id = uid;
+      update public.clan_members set role = 'leader' where clan_id = prev_clan and user_id = heir;
+      update public.profiles set clan_role = 'leader' where id = heir;
+    end if;
+  end if;
+
   update public.profiles
   set active_clan_id = null, clan_role = 'member'
   where id = uid;
 end;
 $$;
 
--- Depositar dinero de atracos al banco del clan
+-- Depositar el botín al banco del clan.
+-- SOLO service_role (el servidor Render). Un cliente autenticado ya no puede
+-- inflar el banco de un clan ajeno pasando p_clan_id/p_user_id arbitrarios.
+drop function if exists public.deposit_clan_cash(text, bigint, text, uuid);
 create or replace function public.deposit_clan_cash(
   p_clan_id text,
   p_amount bigint,
@@ -416,14 +561,14 @@ begin
     raise exception 'Monto inválido';
   end if;
 
+  if p_clan_id is null or not exists (select 1 from public.clans where id = p_clan_id) then
+    raise exception 'Clan no encontrado';
+  end if;
+
   update public.clans
   set bank_cash = bank_cash + p_amount
   where id = p_clan_id
   returning bank_cash into new_balance;
-
-  if new_balance is null then
-    raise exception 'Clan no encontrado';
-  end if;
 
   if uid is not null then
     update public.clan_members
@@ -438,10 +583,10 @@ begin
 end;
 $$;
 
--- Comprar arma con el dinero de la cuenta
+-- Comprar arma: el precio lo pone la base de datos, nunca el cliente
+drop function if exists public.purchase_weapon(text, bigint);
 create or replace function public.purchase_weapon(
-  p_weapon_id text,
-  p_price bigint
+  p_weapon_id text
 )
 returns public.profiles
 language plpgsql
@@ -451,12 +596,15 @@ as $$
 declare
   uid uuid := auth.uid();
   v_prof public.profiles;
+  v_price bigint;
 begin
   if uid is null then
     raise exception 'Debes iniciar sesión';
   end if;
-  if p_price < 0 then
-    raise exception 'Precio inválido';
+
+  select price into v_price from public.shop_weapons where id = p_weapon_id;
+  if v_price is null then
+    raise exception 'Arma inexistente';
   end if;
 
   select * into v_prof from public.profiles where id = uid for update;
@@ -468,12 +616,12 @@ begin
     return v_prof;
   end if;
 
-  if v_prof.cash < p_price then
+  if v_prof.cash < v_price then
     raise exception 'Dinero insuficiente';
   end if;
 
   update public.profiles
-  set cash = cash - p_price,
+  set cash = cash - v_price,
       owned_weapons = array_append(owned_weapons, p_weapon_id)
   where id = uid
   returning * into v_prof;
@@ -482,7 +630,7 @@ begin
 end;
 $$;
 
--- Registrar estadísticas de partida (llamado por el servidor Render con service_role)
+-- Registrar estadísticas de partida (solo el servidor Render con service_role)
 create or replace function public.record_player_match(
   p_user_id uuid,
   p_kills integer,
@@ -523,12 +671,37 @@ begin
 end;
 $$;
 
--- Permisos de ejecución para funciones públicas de cliente y de servidor
+-- ----------------------------------------------------------------------------
+-- 10. PERMISOS DE EJECUCIÓN (lo importante: el cliente NO puede llamar RPCs de servidor)
+-- ----------------------------------------------------------------------------
+revoke all on function public.is_admin(uuid) from public;
+grant execute on function public.is_admin(uuid) to anon, authenticated, service_role;
+
+revoke all on function public.create_clan(text, text, text, text) from public, anon, authenticated;
+grant execute on function public.create_clan(text, text, text, text) to authenticated, service_role;
+
+revoke all on function public.join_clan(text) from public, anon, authenticated;
+grant execute on function public.join_clan(text) to authenticated, service_role;
+
+revoke all on function public.leave_clan() from public, anon, authenticated;
+grant execute on function public.leave_clan() to authenticated, service_role;
+
+-- Banco del clan: ni anon ni authenticated. Solo el servidor con service_role.
+revoke all on function public.deposit_clan_cash(text, bigint, text, uuid) from public, anon, authenticated;
+grant execute on function public.deposit_clan_cash(text, bigint, text, uuid) to service_role;
+
+revoke all on function public.purchase_weapon(text) from public, anon, authenticated;
+grant execute on function public.purchase_weapon(text) to authenticated, service_role;
+
 revoke all on function public.record_player_match(uuid, integer, integer, integer, integer, bigint, boolean, integer) from public, anon, authenticated;
 grant execute on function public.record_player_match(uuid, integer, integer, integer, integer, bigint, boolean, integer) to service_role;
 
-grant execute on function public.create_clan(text, text, text, text) to authenticated;
-grant execute on function public.join_clan(text) to authenticated;
-grant execute on function public.leave_clan() to authenticated;
-grant execute on function public.deposit_clan_cash(text, bigint, text, uuid) to authenticated, service_role;
-grant execute on function public.purchase_weapon(text, bigint) to authenticated;
+-- ============================================================================
+-- CÓMO DAR ACCESO DE ADMIN (Editor de Mapas 3D) A TU CUENTA
+-- Cambia el username por el tuyo y ejecuta esta línea una sola vez:
+--
+--   update public.profiles set is_admin = true where username = 'TU_USUARIO';
+--
+-- Para quitarlo:
+--   update public.profiles set is_admin = false where username = 'TU_USUARIO';
+-- ============================================================================

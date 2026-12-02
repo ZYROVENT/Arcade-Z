@@ -16,6 +16,24 @@ const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || 'http://localhost:3000')
   .map((s) => s.trim())
   .filter(Boolean);
 
+// ----------------------------------------------------------------------------
+// LÍMITES AUTORITATIVOS (los decide el servidor, nunca el cliente)
+// ----------------------------------------------------------------------------
+const MAX_CUSTOM_ROOMS = Number(process.env.MAX_CUSTOM_ROOMS) || 60;
+const ROOM_CREATE_LIMIT = 6; // salas por IP
+const ROOM_CREATE_WINDOW_MS = 10 * 60_000;
+const EMPTY_ROOM_TTL_MS = 120_000;
+const STATE_MAX_PER_SEC = 60;
+const HIT_MAX_PER_WINDOW = 12;
+const HIT_WINDOW_MS = 500;
+const MAX_HITS_PER_SEC = 20;
+const MAX_HIT_RANGE = 220;
+const CHAT_MAX_IN_WINDOW = 3;
+const CHAT_WINDOW_MS = 2000;
+const HEIST_COOLDOWN_MS = 45_000;
+const PLAYER_HEIST_COOLDOWN_MS = 45_000;
+const MAX_HEIST_REWARD = 5000;
+
 const supabaseAdmin =
   SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY
     ? createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
@@ -136,13 +154,41 @@ app.use(
   cors({
     origin(origin, cb) {
       if (!origin) return cb(null, true);
-      if (ALLOWED_ORIGINS.includes(origin)) return cb(null, true);
-      return cb(new Error('Origen no autorizado por CORS'));
+      return cb(null, ALLOWED_ORIGINS.includes(origin));
     },
     methods: ['GET', 'POST', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization'],
   })
 );
+
+// Rechazo limpio (403 JSON) en vez de un 500 del middleware de CORS
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && ALLOWED_ORIGINS.length > 0 && !ALLOWED_ORIGINS.includes(origin)) {
+    return res.status(403).json({ error: 'Origen no autorizado' });
+  }
+  next();
+});
+
+// Rate limit en memoria (por clave: IP, socket, etc.)
+const rateBuckets = new Map();
+function rateLimit(key, limit, windowMs) {
+  const now = Date.now();
+  let bucket = rateBuckets.get(key);
+  if (!bucket || now - bucket.start >= windowMs) {
+    bucket = { start: now, count: 0 };
+    rateBuckets.set(key, bucket);
+  }
+  bucket.count += 1;
+  return bucket.count <= limit;
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, bucket] of rateBuckets) {
+    if (now - bucket.start > 10 * 60_000) rateBuckets.delete(key);
+  }
+}, 5 * 60_000);
 
 // ----------------------------------------------------------------------------
 // ESTADO AUTORITATIVO DE SALAS EN MEMORIA
@@ -256,6 +302,23 @@ async function syncRoomsToSupabase() {
   }
 }
 
+// Borra una sala personalizada y su fila en Supabase (las oficiales nunca se tocan)
+function deleteRoom(roomId) {
+  const room = rooms.get(roomId);
+  if (!room || room.isDefault) return false;
+  rooms.delete(roomId);
+  if (supabaseAdmin) {
+    supabaseAdmin
+      .from('game_rooms')
+      .delete()
+      .eq('id', roomId)
+      .then(({ error }) => {
+        if (error) console.warn('[Supabase] Error borrando game_rooms:', error.message);
+      });
+  }
+  return true;
+}
+
 async function verifyBearerUser(req) {
   if (!supabaseAdmin) return null;
   const authHeader = req.headers.authorization || '';
@@ -289,6 +352,16 @@ app.get('/api/rooms', (_req, res) => {
 
 app.post('/api/rooms', async (req, res) => {
   try {
+    const ip = req.ip || 'unknown';
+    if (!rateLimit(`rooms:${ip}`, ROOM_CREATE_LIMIT, ROOM_CREATE_WINDOW_MS)) {
+      return res.status(429).json({ error: 'Demasiadas salas creadas. Inténtalo más tarde.' });
+    }
+    let customRooms = 0;
+    for (const r of rooms.values()) if (!r.isDefault) customRooms += 1;
+    if (customRooms >= MAX_CUSTOM_ROOMS) {
+      return res.status(429).json({ error: 'Límite de salas alcanzado. Espera a que se liberen.' });
+    }
+
     const body = req.body || {};
     const mode = VALID_MODES.has(body.mode) ? body.mode : 'ciudad';
     const mapId = VALID_MAPS.has(body.mapId) ? body.mapId : 'justice_city';
@@ -374,7 +447,8 @@ app.get('/api/me', async (req, res) => {
     .eq('id', user.id)
     .single();
   if (error) return res.status(404).json({ error: 'Perfil no encontrado' });
-  return res.json({ profile: data });
+  // isAdmin: el cliente solo muestra el Editor de Mapas 3D a administradores
+  return res.json({ profile: data, isAdmin: Boolean(data?.is_admin) });
 });
 
 // ----------------------------------------------------------------------------
@@ -475,7 +549,7 @@ wss.on('connection', (ws, req) => {
     isAlive = true;
   });
 
-  ws.on('message', async (rawBuf) => {
+  const handleMessage = async (rawBuf) => {
     let msg;
     try {
       msg = JSON.parse(rawBuf.toString());
@@ -486,6 +560,10 @@ wss.on('connection', (ws, req) => {
 
     // 1. UNIRSE A SALA
     if (msg.type === 'join_room') {
+      if (!rateLimit(`join:${clientId}`, 10, 10_000)) {
+        sendTo(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Demasiadas solicitudes de sala.' });
+        return;
+      }
       const targetRoomId = typeof msg.roomId === 'string' && rooms.has(msg.roomId) ? msg.roomId : 'sala_central_16';
       const room = rooms.get(targetRoomId);
       if (!room) return;
@@ -500,6 +578,7 @@ wss.on('connection', (ws, req) => {
       let profileName = null;
       let profileClanId = null;
       let profileClanTag = null;
+      let profileIsAdmin = false;
       if (supabaseAdmin && typeof msg.accessToken === 'string' && msg.accessToken.length > 20) {
         try {
           const { data } = await supabaseAdmin.auth.getUser(msg.accessToken);
@@ -507,13 +586,14 @@ wss.on('connection', (ws, req) => {
             verifiedUserId = data.user.id;
             const { data: prof } = await supabaseAdmin
               .from('profiles')
-              .select('display_name, active_clan_id, clan:clans(tag)')
+              .select('display_name, active_clan_id, is_admin, clan:clans(tag)')
               .eq('id', verifiedUserId)
               .single();
             if (prof) {
               profileName = prof.display_name;
               profileClanId = prof.active_clan_id;
               profileClanTag = prof.clan?.tag || null;
+              profileIsAdmin = Boolean(prof.is_admin);
             }
           }
         } catch {
@@ -539,7 +619,7 @@ wss.on('connection', (ws, req) => {
         clanId: profileClanId,
         clanTag: profileClanTag || sanitizeClanTag(msg.clanTag),
         team,
-        criminalPhase: team === 't' && room.mode === 'ciudad' ? 'civilian' : 'robber',
+        criminalPhase: team === 'ct' ? 'civilian' : room.mode === 'ciudad' ? 'civilian' : 'robber',
         x: sp.x,
         y: sp.y,
         z: sp.z,
@@ -561,6 +641,8 @@ wss.on('connection', (ws, req) => {
         cosmetics: sanitizeCosmetics(msg.cosmetics),
         lastShotMs: 0,
         respawnAtMs: 0,
+        nextHeistAtMs: 0,
+        hitWindow: [],
       };
 
       room.players.set(clientId, player);
@@ -569,6 +651,7 @@ wss.on('connection', (ws, req) => {
       sendTo(ws, {
         type: 'room_joined',
         clientId,
+        isAdmin: profileIsAdmin,
         room: summarizeRoom(room),
         customBlueprint: room.customBlueprint,
         self: toPublicPlayer(player),
@@ -590,10 +673,11 @@ wss.on('connection', (ws, req) => {
 
     // 2. SINCRONIZACIÓN DE POSICIÓN / ANIMACIÓN / CONDUCCIÓN
     if (msg.type === 'state') {
+      if (!rateLimit(`state:${clientId}`, STATE_MAX_PER_SEC, 1000)) return;
       player.x = clampNum(msg.x, -320, 320, player.x);
       player.y = clampNum(msg.y, -5, 240, player.y);
       player.z = clampNum(msg.z, -320, 320, player.z);
-      player.yaw = clampNum(msg.yaw, -100, 100, player.yaw);
+      player.yaw = clampNum(msg.yaw, -100000, 100000, player.yaw);
       player.pitch = clampNum(msg.pitch, -1.6, 1.6, player.pitch);
       player.anim = sanitizeText(msg.anim, 20, player.anim);
       if (VALID_WEAPONS.has(msg.weapon)) player.weapon = msg.weapon;
@@ -684,10 +768,23 @@ wss.on('connection', (ws, req) => {
       if (!target || !target.alive || target.clientId === clientId) return;
       if (target.team === player.team && room.mode !== 'ciudad') return;
 
-      const weaponId = VALID_WEAPONS.has(msg.weapon) ? msg.weapon : player.weapon;
+      // Anticheat: cadencia de impactos, rango real y tope de impactos por segundo
+      if (!rateLimit(`hit:${clientId}`, HIT_MAX_PER_WINDOW, HIT_WINDOW_MS)) return;
+      const nowHit = Date.now();
+      player.hitWindow = (player.hitWindow || []).filter((t) => nowHit - t < 1000);
+      if (player.hitWindow.length >= MAX_HITS_PER_SEC) return;
+
+      const dx = target.x - player.x;
+      const dy = target.y - player.y;
+      const dz = target.z - player.z;
+      if (dx * dx + dy * dy + dz * dz > MAX_HIT_RANGE * MAX_HIT_RANGE) return;
+
+      // El arma la decide el servidor: no se puede pegar daño de sniper con un cuchillo
+      const weaponId = player.weapon;
       const maxAllowed = WEAPON_MAX_DAMAGE[weaponId] || 100;
       const dmg = clampNum(msg.damage, 1, maxAllowed, 20);
       const isHeadshot = Boolean(msg.isHeadshot);
+      player.hitWindow.push(nowHit);
 
       let remaining = dmg;
       if (target.armor > 0) {
@@ -741,16 +838,26 @@ wss.on('connection', (ws, req) => {
     // 5. ATRACOS (HEIST SPOTS) Y BANCO DEL CLAN EN SUPABASE
     if (msg.type === 'heist_complete') {
       if (!player.alive) return;
-      const heistId = sanitizeText(msg.heistId, 32, 'banco');
+      const heistId = sanitizeText(msg.heistId, 32, 'banco').toLowerCase().replace(/[^a-z0-9_]/g, '');
+      if (heistId.length < 2) return;
+
       const now = Date.now();
-      const readyAt = room.heistCooldowns.get(heistId) || 0;
+      // Cooldown por punto Y por jugador: inventar IDs nuevos ya no salta el límite
+      const roomReadyAt = room.heistCooldowns.get(heistId) || 0;
+      const playerReadyAt = player.nextHeistAtMs || 0;
+      const readyAt = Math.max(roomReadyAt, playerReadyAt);
       if (now < readyAt) {
-        sendTo(ws, { type: 'heist_rejected', heistId, retryInSec: Math.ceil((readyAt - now) / 1000) });
+        sendTo(ws, {
+          type: 'heist_rejected',
+          heistId,
+          retryInSec: Math.max(1, Math.ceil((readyAt - now) / 1000)),
+        });
         return;
       }
 
-      const reward = clampNum(msg.reward, 300, 5000, 1500);
-      room.heistCooldowns.set(heistId, now + 45_000);
+      const reward = clampNum(msg.reward, 300, MAX_HEIST_REWARD, 1500);
+      room.heistCooldowns.set(heistId, now + HEIST_COOLDOWN_MS);
+      player.nextHeistAtMs = now + PLAYER_HEIST_COOLDOWN_MS;
       player.criminalPhase = 'robber';
       player.heistCash += reward;
       player.heistsCompleted += 1;
@@ -786,6 +893,7 @@ wss.on('connection', (ws, req) => {
 
     // 6. CHAT EN SALA
     if (msg.type === 'chat') {
+      if (!rateLimit(`chat:${clientId}`, CHAT_MAX_IN_WINDOW, CHAT_WINDOW_MS)) return;
       const text = sanitizeText(msg.text, 140, '');
       if (!text) return;
       broadcastRoom(room, {
@@ -797,6 +905,14 @@ wss.on('connection', (ws, req) => {
         text,
       });
     }
+  };
+
+  // Cola serial por socket: evita carreras (p. ej. cobrar dos veces un atraco)
+  let msgChain = Promise.resolve();
+  ws.on('message', (rawBuf) => {
+    msgChain = msgChain
+      .then(() => handleMessage(rawBuf))
+      .catch((err) => console.warn('[WS] Error procesando mensaje:', err?.message || err));
   });
 
   const heartbeat = setInterval(() => {
@@ -822,7 +938,7 @@ wss.on('connection', (ws, req) => {
     room.sockets.delete(clientId);
     broadcastRoom(room, { type: 'player_left', clientId });
     if (!room.isDefault && room.players.size === 0) {
-      rooms.delete(room.id);
+      deleteRoom(room.id);
     }
     void syncRoomsToSupabase();
   });
@@ -883,6 +999,21 @@ setInterval(() => {
 // Sincronizar salas con Supabase cada 30s
 setInterval(() => {
   void syncRoomsToSupabase();
+}, 30_000);
+
+// Reaper: borra salas personalizadas vacías (antes se acumulaban sin límite)
+setInterval(() => {
+  const now = Date.now();
+  for (const room of Array.from(rooms.values())) {
+    if (room.isDefault) continue;
+    if (
+      room.sockets.size === 0 &&
+      room.players.size === 0 &&
+      now - room.createdAt > EMPTY_ROOM_TTL_MS
+    ) {
+      deleteRoom(room.id);
+    }
+  }
 }, 30_000);
 
 server.listen(PORT, '0.0.0.0', () => {
