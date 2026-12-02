@@ -642,9 +642,17 @@ app.patch('/api/profile', async (req, res) => {
     patch.display_name = sanitizeText(body.displayName, 20, 'Operador');
   }
   if (body.cosmetics && typeof body.cosmetics === 'object') {
-    // Se guarda cualquier cosmético conocido; el filtro por bando se aplica al
-    // entrar a la partida, porque el equipo puede cambiar.
-    patch.cosmetics = sanitizeCosmetics(body.cosmetics, 'ct', false);
+    const c = body.cosmetics;
+    // Formato nuevo: una skin por bando { ct, t }
+    if (c.ct || c.t) {
+      patch.cosmetics = {
+        ct: sanitizeCosmetics(c.ct, 'ct', false),
+        t: sanitizeCosmetics(c.t, 't', false),
+      };
+    } else {
+      // Compatibilidad con perfiles antiguos de skin plana
+      patch.cosmetics = sanitizeCosmetics(c, 'ct', false);
+    }
   }
   if (body.loadout && typeof body.loadout === 'object') {
     const pick = (id) => (VALID_WEAPONS.has(id) ? id : null);
