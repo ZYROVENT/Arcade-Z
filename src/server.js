@@ -1,0 +1,892 @@
+import http from 'node:http';
+import crypto from 'node:crypto';
+import express from 'express';
+import cors from 'cors';
+import dotenv from 'dotenv';
+import { WebSocketServer, WebSocket } from 'ws';
+import { createClient } from '@supabase/supabase-js';
+
+dotenv.config();
+
+const PORT = Number(process.env.PORT) || 10000;
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim();
+const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || 'http://localhost:3000')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+const supabaseAdmin =
+  SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY
+    ? createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      })
+    : null;
+
+const VALID_MODES = new Set(['ciudad', 'atraco', 'botin']);
+const VALID_MAPS = new Set(['justice_city', 'dust_citadel', 'cyber_nexus', 'custom']);
+const VALID_CAPACITIES = new Set([8, 12, 16]);
+const VALID_WEAPONS = new Set([
+  'rifle',
+  'm4a1',
+  'smg',
+  'p90',
+  'shotgun',
+  'sniper',
+  'minigun',
+  'rpg',
+  'glock',
+  'usp',
+  'pistol',
+  'duals',
+  'combat_knife',
+  'karambit',
+  'butterfly',
+  'pan',
+  'axe',
+  'knife',
+  'grenade',
+  'c4',
+]);
+
+const WEAPON_MAX_DAMAGE = {
+  rifle: 88,
+  m4a1: 78,
+  smg: 46,
+  p90: 46,
+  shotgun: 165,
+  sniper: 300,
+  minigun: 48,
+  rpg: 200,
+  glock: 58,
+  usp: 84,
+  pistol: 138,
+  duals: 60,
+  combat_knife: 120,
+  karambit: 145,
+  butterfly: 145,
+  pan: 160,
+  axe: 175,
+  knife: 190,
+  grenade: 185,
+  c4: 260,
+};
+
+function clampNum(v, min, max, fallback = 0) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function sanitizeText(v, maxLen = 24, fallback = 'Operador') {
+  if (typeof v !== 'string') return fallback;
+  const cleaned = v.replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, maxLen);
+  return cleaned || fallback;
+}
+
+function sanitizeClanTag(v) {
+  if (typeof v !== 'string') return null;
+  const tag = v.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
+  return tag.length >= 2 ? tag : null;
+}
+
+function sanitizeCosmetics(c) {
+  if (!c || typeof c !== 'object') return null;
+  return {
+    helmet: sanitizeText(c.helmet, 20, 'tactical'),
+    suit: sanitizeText(c.suit, 20, 'cobalt'),
+    killEffect: sanitizeText(c.killEffect, 20, 'default'),
+  };
+}
+
+function toPublicPlayer(p) {
+  return {
+    clientId: p.clientId,
+    name: p.name,
+    clanTag: p.clanTag,
+    team: p.team,
+    criminalPhase: p.criminalPhase,
+    x: p.x,
+    y: p.y,
+    z: p.z,
+    yaw: p.yaw,
+    pitch: p.pitch,
+    anim: p.anim,
+    weapon: p.weapon,
+    hp: p.hp,
+    maxHp: p.maxHp,
+    armor: p.armor,
+    alive: p.alive,
+    kills: p.kills,
+    deaths: p.deaths,
+    headshots: p.headshots,
+    score: p.score,
+    vehicleId: p.vehicleId,
+    cosmetics: p.cosmetics,
+  };
+}
+
+// ----------------------------------------------------------------------------
+// EXPRESS HTTP + CORS + REST API
+// ----------------------------------------------------------------------------
+const app = express();
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '512kb' }));
+app.use(
+  cors({
+    origin(origin, cb) {
+      if (!origin) return cb(null, true);
+      if (ALLOWED_ORIGINS.includes(origin)) return cb(null, true);
+      return cb(new Error('Origen no autorizado por CORS'));
+    },
+    methods: ['GET', 'POST', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+  })
+);
+
+// ----------------------------------------------------------------------------
+// ESTADO AUTORITATIVO DE SALAS EN MEMORIA
+// ----------------------------------------------------------------------------
+const rooms = new Map();
+
+function createRoomRecord({ id, name, mode, mapId, maxPlayers, isDefault = false, customBlueprint = null }) {
+  const room = {
+    id,
+    name: sanitizeText(name, 42, 'Sala Táctica'),
+    mode: VALID_MODES.has(mode) ? mode : 'ciudad',
+    mapId: VALID_MAPS.has(mapId) ? mapId : 'justice_city',
+    maxPlayers: VALID_CAPACITIES.has(Number(maxPlayers)) ? Number(maxPlayers) : 16,
+    isDefault,
+    customBlueprint,
+    createdAt: Date.now(),
+    matchStartedAt: Date.now(),
+    ctScore: 0,
+    tScore: 0,
+    round: 1,
+    bomb: {
+      status: 'carrying',
+      site: null,
+      timer: 40,
+      carrierId: null,
+    },
+    ctf: {
+      ctCaptures: 0,
+      tCaptures: 0,
+      ctFlagStatus: 'base',
+      tFlagStatus: 'base',
+      ctHolderId: null,
+      tHolderId: null,
+    },
+    heistCooldowns: new Map(), // heistId -> readyAtMs
+    vehicles: new Map(), // vehicleId -> { id, kind, x, y, z, yaw, pitch, roll, speed, driverId, hp, maxHp }
+    players: new Map(), // clientId -> playerState
+    sockets: new Map(), // clientId -> ws
+  };
+  rooms.set(id, room);
+  return room;
+}
+
+// Salas oficiales iniciales para que siempre aparezcan activas
+createRoomRecord({
+  id: 'sala_central_16',
+  name: 'Sala #01 · Ciudad Central (16J)',
+  mode: 'ciudad',
+  mapId: 'justice_city',
+  maxPlayers: 16,
+  isDefault: true,
+});
+createRoomRecord({
+  id: 'sala_atraco_16',
+  name: 'Sala #02 · Gran Atraco Banco',
+  mode: 'atraco',
+  mapId: 'justice_city',
+  maxPlayers: 16,
+  isDefault: true,
+});
+createRoomRecord({
+  id: 'sala_botin_12',
+  name: 'Sala #03 · Distrito Botín',
+  mode: 'botin',
+  mapId: 'justice_city',
+  maxPlayers: 12,
+  isDefault: true,
+});
+createRoomRecord({
+  id: 'sala_ciudadela_8',
+  name: 'Sala #04 · Ciudadela 4v4',
+  mode: 'atraco',
+  mapId: 'dust_citadel',
+  maxPlayers: 8,
+  isDefault: true,
+});
+
+function summarizeRoom(room) {
+  return {
+    id: room.id,
+    name: room.name,
+    mode: room.mode,
+    mapId: room.mapId,
+    maxPlayers: room.maxPlayers,
+    activePlayers: room.players.size,
+    ctScore: room.ctScore,
+    tScore: room.tScore,
+    hostType: 'render_multiplayer',
+  };
+}
+
+async function syncRoomsToSupabase() {
+  if (!supabaseAdmin) return;
+  try {
+    const rows = Array.from(rooms.values()).map((r) => ({
+      id: r.id,
+      name: r.name,
+      mode: r.mode,
+      map_id: r.mapId,
+      max_players: r.maxPlayers,
+      active_players: r.players.size,
+      status: r.players.size > 0 ? 'in_progress' : 'open',
+      region: 'render',
+      updated_at: new Date().toISOString(),
+    }));
+    if (rows.length > 0) {
+      await supabaseAdmin.from('game_rooms').upsert(rows, { onConflict: 'id' });
+    }
+  } catch (err) {
+    console.warn('[Supabase] Error sincronizando game_rooms:', err?.message || err);
+  }
+}
+
+async function verifyBearerUser(req) {
+  if (!supabaseAdmin) return null;
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+  const { data, error } = await supabaseAdmin.auth.getUser(token);
+  if (error || !data?.user) return null;
+  return data.user;
+}
+
+// Health check para Render
+app.get('/health', (_req, res) => {
+  let totalPlayers = 0;
+  for (const r of rooms.values()) totalPlayers += r.players.size;
+  res.json({
+    ok: true,
+    service: 'justice-rivals-multiplayer',
+    rooms: rooms.size,
+    onlinePlayers: totalPlayers,
+    supabaseConnected: Boolean(supabaseAdmin),
+    uptimeSec: Math.round(process.uptime()),
+  });
+});
+
+app.get('/api/rooms', (_req, res) => {
+  res.json({
+    rooms: Array.from(rooms.values()).map(summarizeRoom),
+  });
+});
+
+app.post('/api/rooms', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const mode = VALID_MODES.has(body.mode) ? body.mode : 'ciudad';
+    const mapId = VALID_MAPS.has(body.mapId) ? body.mapId : 'justice_city';
+    const maxPlayers = VALID_CAPACITIES.has(Number(body.maxPlayers)) ? Number(body.maxPlayers) : 16;
+    const rawBp = body.customBlueprint;
+    const validBp =
+      mapId === 'custom' &&
+      rawBp &&
+      typeof rawBp === 'object' &&
+      Array.isArray(rawBp.objects) &&
+      rawBp.objects.length <= 800
+        ? {
+            name: sanitizeText(rawBp.name, 48, 'Mapa Personalizado'),
+            theme: rawBp.theme === 'cyber' ? 'cyber' : 'dust',
+            floorMaterial: typeof rawBp.floorMaterial === 'string' ? sanitizeText(rawBp.floorMaterial, 24, '') : undefined,
+            arenaBounds: clampNum(rawBp.arenaBounds, 32, 320, 250),
+            objects: rawBp.objects,
+          }
+        : null;
+    const roomId = `sala_${crypto.randomBytes(4).toString('hex')}`;
+    const room = createRoomRecord({
+      id: roomId,
+      name: body.name || `Sala ${mode.toUpperCase()} (${maxPlayers}J)`,
+      mode,
+      mapId,
+      maxPlayers,
+      isDefault: false,
+      customBlueprint: validBp,
+    });
+    void syncRoomsToSupabase();
+    res.status(201).json({ room: summarizeRoom(room) });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || 'No se pudo crear la sala' });
+  }
+});
+
+app.get('/api/clans', async (_req, res) => {
+  if (!supabaseAdmin) {
+    return res.json({ clans: [], source: 'offline' });
+  }
+  const { data, error } = await supabaseAdmin
+    .from('clans')
+    .select('*')
+    .order('bank_cash', { ascending: false })
+    .limit(50);
+  if (error) return res.status(500).json({ error: error.message });
+  return res.json({ clans: data || [], source: 'supabase' });
+});
+
+app.get('/api/leaderboard', async (_req, res) => {
+  if (!supabaseAdmin) {
+    return res.json({ players: [], source: 'offline' });
+  }
+  const { data, error } = await supabaseAdmin
+    .from('profiles')
+    .select('id, username, display_name, level, best_score, kills, deaths, wins, active_clan_id')
+    .order('best_score', { ascending: false })
+    .limit(50);
+  if (error) return res.status(500).json({ error: error.message });
+  return res.json({ players: data || [], source: 'supabase' });
+});
+
+app.get('/api/maps', async (_req, res) => {
+  if (!supabaseAdmin) {
+    return res.json({ maps: [], source: 'offline' });
+  }
+  const { data, error } = await supabaseAdmin
+    .from('custom_maps')
+    .select('id, name, theme, floor_material, arena_bounds, objects, plays_count, likes_count, updated_at')
+    .eq('is_public', true)
+    .order('plays_count', { ascending: false })
+    .limit(30);
+  if (error) return res.status(500).json({ error: error.message });
+  return res.json({ maps: data || [], source: 'supabase' });
+});
+
+app.get('/api/me', async (req, res) => {
+  const user = await verifyBearerUser(req);
+  if (!user) return res.status(401).json({ error: 'Token inválido o no autenticado' });
+  const { data, error } = await supabaseAdmin
+    .from('profiles')
+    .select('*, clan:clans(*)')
+    .eq('id', user.id)
+    .single();
+  if (error) return res.status(404).json({ error: 'Perfil no encontrado' });
+  return res.json({ profile: data });
+});
+
+// ----------------------------------------------------------------------------
+// WEBSOCKET MULTIJUGADOR AUTORITATIVO
+// ----------------------------------------------------------------------------
+const server = http.createServer(app);
+const wss = new WebSocketServer({
+  server,
+  path: '/ws',
+  maxPayload: 64 * 1024,
+});
+
+function sendTo(ws, payload) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function broadcastRoom(room, payload, excludeId = null) {
+  const raw = JSON.stringify(payload);
+  for (const [cid, sock] of room.sockets.entries()) {
+    if (cid === excludeId) continue;
+    if (sock.readyState === WebSocket.OPEN) {
+      sock.send(raw);
+    }
+  }
+}
+
+function pickBalancedTeam(room, requestedTeam) {
+  let ctCount = 0;
+  let tCount = 0;
+  for (const p of room.players.values()) {
+    if (p.team === 'ct') ctCount += 1;
+    else tCount += 1;
+  }
+  if (requestedTeam === 'ct' && ctCount <= tCount + 1) return 'ct';
+  if (requestedTeam === 't' && tCount <= ctCount + 1) return 't';
+  return ctCount <= tCount ? 'ct' : 't';
+}
+
+function getSpawnForTeam(room, team) {
+  if (room.mapId === 'justice_city') {
+    const spread = (Math.random() - 0.5) * 28;
+    return team === 'ct'
+      ? { x: spread, y: 0, z: -178, yaw: Math.PI }
+      : { x: spread, y: 0, z: 178, yaw: 0 };
+  }
+  const spread = (Math.random() - 0.5) * 14;
+  return team === 'ct'
+    ? { x: spread, y: 0, z: -42, yaw: Math.PI }
+    : { x: spread, y: 0, z: 42, yaw: 0 };
+}
+
+async function persistKillOrMatchStat(player, won) {
+  if (!supabaseAdmin || !player.userId) return;
+  try {
+    await supabaseAdmin.rpc('record_player_match', {
+      p_user_id: player.userId,
+      p_kills: player.kills,
+      p_deaths: player.deaths,
+      p_headshots: player.headshots,
+      p_score: player.score,
+      p_cash_earned: player.heistCash,
+      p_won: Boolean(won),
+      p_heists: player.heistsCompleted,
+    });
+  } catch (err) {
+    console.warn('[Supabase] Error guardando progreso del jugador:', err?.message || err);
+  }
+}
+
+function detachPlayerFromAnyVehicle(room, clientId) {
+  for (const veh of room.vehicles.values()) {
+    if (veh.driverId === clientId) {
+      veh.driverId = null;
+      broadcastRoom(room, {
+        type: 'vehicle_seat',
+        vehicleId: veh.id,
+        driverId: null,
+      });
+    }
+  }
+}
+
+wss.on('connection', (ws, req) => {
+  // Validar Origin en upgrade WS si ALLOWED_ORIGINS está configurado
+  const origin = req.headers.origin;
+  if (origin && ALLOWED_ORIGINS.length > 0 && !ALLOWED_ORIGINS.includes(origin)) {
+    ws.close(1008, 'Origen no permitido');
+    return;
+  }
+
+  const clientId = `p_${crypto.randomBytes(6).toString('hex')}`;
+  let currentRoomId = null;
+  let isAlive = true;
+
+  ws.on('pong', () => {
+    isAlive = true;
+  });
+
+  ws.on('message', async (rawBuf) => {
+    let msg;
+    try {
+      msg = JSON.parse(rawBuf.toString());
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== 'object') return;
+
+    // 1. UNIRSE A SALA
+    if (msg.type === 'join_room') {
+      const targetRoomId = typeof msg.roomId === 'string' && rooms.has(msg.roomId) ? msg.roomId : 'sala_central_16';
+      const room = rooms.get(targetRoomId);
+      if (!room) return;
+
+      if (room.players.size >= room.maxPlayers) {
+        sendTo(ws, { type: 'error', code: 'ROOM_FULL', message: 'La sala está llena (máx. jugadores).' });
+        return;
+      }
+
+      // Verificar token JWT de Supabase si el cliente inició sesión
+      let verifiedUserId = null;
+      let profileName = null;
+      let profileClanId = null;
+      let profileClanTag = null;
+      if (supabaseAdmin && typeof msg.accessToken === 'string' && msg.accessToken.length > 20) {
+        try {
+          const { data } = await supabaseAdmin.auth.getUser(msg.accessToken);
+          if (data?.user) {
+            verifiedUserId = data.user.id;
+            const { data: prof } = await supabaseAdmin
+              .from('profiles')
+              .select('display_name, active_clan_id, clan:clans(tag)')
+              .eq('id', verifiedUserId)
+              .single();
+            if (prof) {
+              profileName = prof.display_name;
+              profileClanId = prof.active_clan_id;
+              profileClanTag = prof.clan?.tag || null;
+            }
+          }
+        } catch {
+          // continúa como invitado si el token expiró
+        }
+      }
+
+      if (currentRoomId && rooms.has(currentRoomId)) {
+        const oldRoom = rooms.get(currentRoomId);
+        detachPlayerFromAnyVehicle(oldRoom, clientId);
+        oldRoom.players.delete(clientId);
+        oldRoom.sockets.delete(clientId);
+        broadcastRoom(oldRoom, { type: 'player_left', clientId });
+      }
+
+      currentRoomId = room.id;
+      const team = pickBalancedTeam(room, msg.team);
+      const sp = getSpawnForTeam(room, team);
+      const player = {
+        clientId,
+        userId: verifiedUserId,
+        name: sanitizeText(profileName || msg.name, 22, `Jugador_${clientId.slice(-4)}`),
+        clanId: profileClanId,
+        clanTag: profileClanTag || sanitizeClanTag(msg.clanTag),
+        team,
+        criminalPhase: team === 't' && room.mode === 'ciudad' ? 'civilian' : 'robber',
+        x: sp.x,
+        y: sp.y,
+        z: sp.z,
+        yaw: sp.yaw,
+        pitch: 0,
+        anim: 'idle',
+        weapon: VALID_WEAPONS.has(msg.weapon) ? msg.weapon : 'rifle',
+        hp: 100,
+        maxHp: 100,
+        armor: 50,
+        alive: true,
+        kills: 0,
+        deaths: 0,
+        headshots: 0,
+        score: 0,
+        heistCash: 0,
+        heistsCompleted: 0,
+        vehicleId: null,
+        cosmetics: sanitizeCosmetics(msg.cosmetics),
+        lastShotMs: 0,
+        respawnAtMs: 0,
+      };
+
+      room.players.set(clientId, player);
+      room.sockets.set(clientId, ws);
+
+      sendTo(ws, {
+        type: 'room_joined',
+        clientId,
+        room: summarizeRoom(room),
+        customBlueprint: room.customBlueprint,
+        self: toPublicPlayer(player),
+        players: Array.from(room.players.values()).map(toPublicPlayer),
+        vehicles: Array.from(room.vehicles.values()),
+        bomb: room.bomb,
+        ctf: room.ctf,
+      });
+
+      broadcastRoom(room, { type: 'player_joined', player: toPublicPlayer(player) }, clientId);
+      void syncRoomsToSupabase();
+      return;
+    }
+
+    if (!currentRoomId || !rooms.has(currentRoomId)) return;
+    const room = rooms.get(currentRoomId);
+    const player = room.players.get(clientId);
+    if (!player) return;
+
+    // 2. SINCRONIZACIÓN DE POSICIÓN / ANIMACIÓN / CONDUCCIÓN
+    if (msg.type === 'state') {
+      player.x = clampNum(msg.x, -320, 320, player.x);
+      player.y = clampNum(msg.y, -5, 240, player.y);
+      player.z = clampNum(msg.z, -320, 320, player.z);
+      player.yaw = clampNum(msg.yaw, -100, 100, player.yaw);
+      player.pitch = clampNum(msg.pitch, -1.6, 1.6, player.pitch);
+      player.anim = sanitizeText(msg.anim, 20, player.anim);
+      if (VALID_WEAPONS.has(msg.weapon)) player.weapon = msg.weapon;
+      if (msg.criminalPhase === 'civilian' || msg.criminalPhase === 'robber') {
+        player.criminalPhase = msg.criminalPhase;
+      }
+
+      if (msg.vehicle && typeof msg.vehicle === 'object' && player.vehicleId !== null) {
+        const veh = room.vehicles.get(player.vehicleId);
+        if (veh && veh.driverId === clientId) {
+          veh.x = clampNum(msg.vehicle.x, -320, 320, veh.x);
+          veh.y = clampNum(msg.vehicle.y, -5, 240, veh.y);
+          veh.z = clampNum(msg.vehicle.z, -320, 320, veh.z);
+          veh.yaw = clampNum(msg.vehicle.yaw, -100, 100, veh.yaw);
+          veh.pitch = clampNum(msg.vehicle.pitch, -1.5, 1.5, veh.pitch);
+          veh.roll = clampNum(msg.vehicle.roll, -1.5, 1.5, veh.roll);
+          veh.speed = clampNum(msg.vehicle.speed, -40, 95, veh.speed);
+          veh.sirenActive = Boolean(msg.vehicle.sirenActive);
+        }
+      }
+      return;
+    }
+
+    // 3. SUBIR / BAJAR DE VEHÍCULO CON BLOQUEO DE ASIENTO EN SERVIDOR
+    if (msg.type === 'vehicle_enter') {
+      const vid = Number(msg.vehicleId);
+      if (!Number.isInteger(vid) || vid < 0 || vid > 500) return;
+      let veh = room.vehicles.get(vid);
+      if (!veh) {
+        veh = {
+          id: vid,
+          kind: sanitizeText(msg.kind, 24, 'police_car'),
+          x: clampNum(msg.x, -320, 320, player.x),
+          y: clampNum(msg.y, -5, 240, player.y),
+          z: clampNum(msg.z, -320, 320, player.z),
+          yaw: clampNum(msg.yaw, -100, 100, 0),
+          pitch: 0,
+          roll: 0,
+          speed: 0,
+          hp: 400,
+          maxHp: 400,
+          driverId: null,
+          sirenActive: false,
+        };
+        room.vehicles.set(vid, veh);
+      }
+      if (veh.driverId && veh.driverId !== clientId) {
+        sendTo(ws, { type: 'vehicle_denied', vehicleId: vid, reason: 'Asiento ocupado por otro jugador' });
+        return;
+      }
+      detachPlayerFromAnyVehicle(room, clientId);
+      veh.driverId = clientId;
+      player.vehicleId = vid;
+      broadcastRoom(room, { type: 'vehicle_seat', vehicleId: vid, driverId: clientId, vehicle: veh });
+      return;
+    }
+
+    if (msg.type === 'vehicle_exit') {
+      detachPlayerFromAnyVehicle(room, clientId);
+      player.vehicleId = null;
+      return;
+    }
+
+    // 4. DISPARO Y DAÑO AUTORITATIVO
+    if (msg.type === 'shoot') {
+      if (!player.alive) return;
+      const now = Date.now();
+      if (now - player.lastShotMs < 40) return; // antispam
+      player.lastShotMs = now;
+      broadcastRoom(
+        room,
+        {
+          type: 'remote_shot',
+          clientId,
+          weapon: player.weapon,
+          origin: msg.origin,
+          dir: msg.dir,
+        },
+        clientId
+      );
+      return;
+    }
+
+    if (msg.type === 'hit_player') {
+      if (!player.alive) return;
+      const targetId = typeof msg.targetId === 'string' ? msg.targetId : '';
+      const target = room.players.get(targetId);
+      if (!target || !target.alive || target.clientId === clientId) return;
+      if (target.team === player.team && room.mode !== 'ciudad') return;
+
+      const weaponId = VALID_WEAPONS.has(msg.weapon) ? msg.weapon : player.weapon;
+      const maxAllowed = WEAPON_MAX_DAMAGE[weaponId] || 100;
+      const dmg = clampNum(msg.damage, 1, maxAllowed, 20);
+      const isHeadshot = Boolean(msg.isHeadshot);
+
+      let remaining = dmg;
+      if (target.armor > 0) {
+        const absorb = Math.min(target.armor, Math.round(dmg * 0.42));
+        target.armor -= absorb;
+        remaining -= absorb;
+      }
+      target.hp = Math.max(0, target.hp - remaining);
+
+      broadcastRoom(room, {
+        type: 'player_damaged',
+        targetId: target.clientId,
+        attackerId: clientId,
+        hp: target.hp,
+        armor: target.armor,
+        isHeadshot,
+      });
+
+      if (target.hp <= 0) {
+        target.alive = false;
+        target.deaths += 1;
+        target.respawnAtMs = Date.now() + 4500;
+        detachPlayerFromAnyVehicle(room, target.clientId);
+        target.vehicleId = null;
+
+        player.kills += 1;
+        if (isHeadshot) player.headshots += 1;
+        player.score += isHeadshot ? 160 : 100;
+        if (player.team === 'ct') room.ctScore += 1;
+        else room.tScore += 1;
+
+        broadcastRoom(room, {
+          type: 'player_killed',
+          killerId: clientId,
+          killerName: player.name,
+          killerTeam: player.team,
+          killerClan: player.clanTag,
+          victimId: target.clientId,
+          victimName: target.name,
+          victimTeam: target.team,
+          victimClan: target.clanTag,
+          weapon: weaponId,
+          isHeadshot,
+          ctScore: room.ctScore,
+          tScore: room.tScore,
+        });
+      }
+      return;
+    }
+
+    // 5. ATRACOS (HEIST SPOTS) Y BANCO DEL CLAN EN SUPABASE
+    if (msg.type === 'heist_complete') {
+      if (!player.alive) return;
+      const heistId = sanitizeText(msg.heistId, 32, 'banco');
+      const now = Date.now();
+      const readyAt = room.heistCooldowns.get(heistId) || 0;
+      if (now < readyAt) {
+        sendTo(ws, { type: 'heist_rejected', heistId, retryInSec: Math.ceil((readyAt - now) / 1000) });
+        return;
+      }
+
+      const reward = clampNum(msg.reward, 300, 5000, 1500);
+      room.heistCooldowns.set(heistId, now + 45_000);
+      player.criminalPhase = 'robber';
+      player.heistCash += reward;
+      player.heistsCompleted += 1;
+      player.score += Math.round(reward * 0.25);
+
+      let clanBankBalance = null;
+      if (supabaseAdmin && player.clanId) {
+        try {
+          const clanCut = Math.round(reward * 0.25);
+          const { data } = await supabaseAdmin.rpc('deposit_clan_cash', {
+            p_clan_id: player.clanId,
+            p_amount: clanCut,
+            p_reason: `Atraco ${heistId}`,
+            p_user_id: player.userId,
+          });
+          clanBankBalance = data;
+        } catch (err) {
+          console.warn('[Supabase] Error deposit_clan_cash:', err?.message || err);
+        }
+      }
+
+      broadcastRoom(room, {
+        type: 'heist_completed',
+        heistId,
+        byId: clientId,
+        byName: player.name,
+        reward,
+        cooldownSec: 45,
+        clanBankBalance,
+      });
+      return;
+    }
+
+    // 6. CHAT EN SALA
+    if (msg.type === 'chat') {
+      const text = sanitizeText(msg.text, 140, '');
+      if (!text) return;
+      broadcastRoom(room, {
+        type: 'chat',
+        clientId,
+        name: player.name,
+        team: player.team,
+        clanTag: player.clanTag,
+        text,
+      });
+    }
+  });
+
+  const heartbeat = setInterval(() => {
+    if (!isAlive) {
+      clearInterval(heartbeat);
+      ws.terminate();
+      return;
+    }
+    isAlive = false;
+    ws.ping();
+  }, 25_000);
+
+  ws.on('close', () => {
+    clearInterval(heartbeat);
+    if (!currentRoomId || !rooms.has(currentRoomId)) return;
+    const room = rooms.get(currentRoomId);
+    const player = room.players.get(clientId);
+    if (player) {
+      void persistKillOrMatchStat(player, false);
+    }
+    detachPlayerFromAnyVehicle(room, clientId);
+    room.players.delete(clientId);
+    room.sockets.delete(clientId);
+    broadcastRoom(room, { type: 'player_left', clientId });
+    if (!room.isDefault && room.players.size === 0) {
+      rooms.delete(room.id);
+    }
+    void syncRoomsToSupabase();
+  });
+});
+
+// ----------------------------------------------------------------------------
+// TICK DE ESTADO 20 Hz (50ms) Y RESPAWN EN SALAS ACTIVAS
+// ----------------------------------------------------------------------------
+setInterval(() => {
+  const now = Date.now();
+  for (const room of rooms.values()) {
+    if (room.players.size === 0) continue;
+
+    for (const p of room.players.values()) {
+      if (!p.alive && p.respawnAtMs > 0 && now >= p.respawnAtMs) {
+        const sp = getSpawnForTeam(room, p.team);
+        p.alive = true;
+        p.hp = p.maxHp;
+        p.armor = 50;
+        p.x = sp.x;
+        p.y = sp.y;
+        p.z = sp.z;
+        p.yaw = sp.yaw;
+        p.respawnAtMs = 0;
+        broadcastRoom(room, { type: 'player_respawned', player: toPublicPlayer(p) });
+      }
+    }
+
+    const snapshotPlayers = Array.from(room.players.values()).map((p) => ({
+      clientId: p.clientId,
+      name: p.name,
+      team: p.team,
+      clanTag: p.clanTag,
+      criminalPhase: p.criminalPhase,
+      x: p.x,
+      y: p.y,
+      z: p.z,
+      yaw: p.yaw,
+      pitch: p.pitch,
+      anim: p.anim,
+      weapon: p.weapon,
+      hp: p.hp,
+      alive: p.alive,
+      vehicleId: p.vehicleId,
+    }));
+
+    const snapshotVehicles = Array.from(room.vehicles.values());
+
+    broadcastRoom(room, {
+      type: 'world_tick',
+      t: now,
+      players: snapshotPlayers,
+      vehicles: snapshotVehicles,
+    });
+  }
+}, 50);
+
+// Sincronizar salas con Supabase cada 30s
+setInterval(() => {
+  void syncRoomsToSupabase();
+}, 30_000);
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`[Justice Rivals Render Server] Escuchando en puerto ${PORT}`);
+  console.log(`[Supabase] ${supabaseAdmin ? 'Conectado' : 'Modo sin Supabase (solo salas en memoria)'}`);
+  void syncRoomsToSupabase();
+});
