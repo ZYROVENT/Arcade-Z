@@ -733,6 +733,291 @@ app.post('/api/clans/invites/accept', (req, res) => resolveClanInvite(req, res, 
 app.post('/api/clans/invites/decline', (req, res) => resolveClanInvite(req, res, 'decline_clan_invite'));
 
 // ----------------------------------------------------------------------------
+// CLANES: CREAR + MIEMBROS
+// ----------------------------------------------------------------------------
+app.post('/api/clans', async (req, res) => {
+  const user = await verifyBearerUser(req);
+  if (!user) return res.status(401).json({ error: 'Token inválido o no autenticado' });
+  if (!rateLimit(`createclan:${user.id}`, 3, 60_000)) {
+    return res.status(429).json({ error: 'Espera un momento antes de crear otro clan' });
+  }
+
+  const name = sanitizeText(req.body?.name, 32, '').trim();
+  const tag = String(req.body?.tag || '').toUpperCase().trim();
+  const color = /^#[0-9A-Fa-f]{6}$/.test(String(req.body?.color || ''))
+    ? String(req.body.color).toUpperCase()
+    : '#38BDF8';
+  const faction = ['any', 'ct', 't'].includes(req.body?.faction) ? req.body.faction : 'any';
+
+  if (name.length < 2) return res.status(400).json({ error: 'El nombre necesita al menos 2 letras' });
+  if (!/^[A-Z0-9]{2,4}$/.test(tag)) {
+    return res.status(400).json({ error: 'La etiqueta debe tener 2-4 letras o números' });
+  }
+
+  const { data: prof } = await supabaseAdmin
+    .from('profiles')
+    .select('active_clan_id')
+    .eq('id', user.id)
+    .single();
+  if (prof?.active_clan_id) {
+    return res.status(400).json({ error: 'Ya estás en un clan: sal del actual antes de crear otro' });
+  }
+
+  const { data: taken } = await supabaseAdmin.from('clans').select('id').eq('tag', tag).maybeSingle();
+  if (taken) return res.status(400).json({ error: 'Esa etiqueta ya está en uso' });
+
+  const { data: clan, error } = await supabaseAdmin
+    .from('clans')
+    .insert({ name, tag, color, faction, owner_id: user.id, members_count: 1, bank_cash: 5000 })
+    .select('id, name, tag, color, faction')
+    .single();
+  if (error) return res.status(400).json({ error: error.message });
+
+  await supabaseAdmin.from('clan_members').insert({ clan_id: clan.id, user_id: user.id, role: 'leader' });
+  await supabaseAdmin
+    .from('profiles')
+    .update({ active_clan_id: clan.id, clan_role: 'leader' })
+    .eq('id', user.id);
+
+  const info = await profileInfo(user.id);
+  res.status(201).json({ clan, ...info });
+});
+
+app.get('/api/clans/members', async (req, res) => {
+  const user = await verifyBearerUser(req);
+  if (!user) return res.status(401).json({ error: 'Token inválido o no autenticado' });
+
+  const { data: prof } = await supabaseAdmin
+    .from('profiles')
+    .select('active_clan_id')
+    .eq('id', user.id)
+    .single();
+  if (!prof?.active_clan_id) return res.json({ members: [] });
+
+  const { data: rows } = await supabaseAdmin
+    .from('clan_members')
+    .select('role, joined_at, contributed_cash, user_id')
+    .eq('clan_id', prof.active_clan_id)
+    .order('joined_at', { ascending: true });
+
+  const ids = (rows || []).map((r) => r.user_id);
+  const { data: profs } = ids.length
+    ? await supabaseAdmin.from('profiles').select('id, username, display_name, level, wins').in('id', ids)
+    : { data: [] };
+  const byId = new Map((profs || []).map((p) => [p.id, p]));
+
+  res.json({
+    members: (rows || []).map((r) => ({
+      userId: r.user_id,
+      role: r.role,
+      joinedAt: r.joined_at,
+      contributed: Number(r.contributed_cash || 0),
+      name: byId.get(r.user_id)?.display_name || byId.get(r.user_id)?.username || 'Operador',
+      level: byId.get(r.user_id)?.level ?? 1,
+      wins: byId.get(r.user_id)?.wins ?? 0,
+    })),
+  });
+});
+
+// ----------------------------------------------------------------------------
+// AMIGOS
+// ----------------------------------------------------------------------------
+async function publicProfilesByIds(ids) {
+  if (!ids.length) return new Map();
+  const { data } = await supabaseAdmin
+    .from('profiles')
+    .select('id, username, display_name, level')
+    .in('id', ids);
+  return new Map((data || []).map((p) => [p.id, p]));
+}
+
+app.get('/api/friends', async (req, res) => {
+  const user = await verifyBearerUser(req);
+  if (!user) return res.status(401).json({ error: 'Token inválido o no autenticado' });
+
+  const { data: rows } = await supabaseAdmin
+    .from('friendships')
+    .select('id, requester, addressee, status, created_at')
+    .or(`requester.eq.${user.id},addressee.eq.${user.id}`)
+    .order('created_at', { ascending: false });
+
+  const ids = [...new Set((rows || []).flatMap((r) => [r.requester, r.addressee]))].filter(
+    (id) => id !== user.id
+  );
+  const byId = await publicProfilesByIds(ids);
+
+  const friends = (rows || []).map((r) => {
+    const incoming = r.addressee === user.id;
+    const otherId = incoming ? r.requester : r.addressee;
+    const p = byId.get(otherId);
+    return {
+      id: r.id,
+      status: r.status,
+      direction: incoming ? 'in' : 'out',
+      name: p?.display_name || p?.username || 'Operador',
+      level: p?.level ?? 1,
+    };
+  });
+
+  res.json({
+    friends: friends.filter((f) => f.status === 'accepted'),
+    incoming: friends.filter((f) => f.status === 'pending' && f.direction === 'in'),
+    outgoing: friends.filter((f) => f.status === 'pending' && f.direction === 'out'),
+  });
+});
+
+app.post('/api/friends', async (req, res) => {
+  const user = await verifyBearerUser(req);
+  if (!user) return res.status(401).json({ error: 'Token inválido o no autenticado' });
+  if (!rateLimit(`friend:${user.id}`, 12, 60_000)) {
+    return res.status(429).json({ error: 'Demasiadas solicitudes, espera un minuto' });
+  }
+
+  const needle = sanitizeText(req.body?.username, 32, '').trim();
+  if (needle.length < 2) return res.status(400).json({ error: 'Escribe un usuario' });
+
+  const { data: target } = await supabaseAdmin
+    .from('profiles')
+    .select('id, display_name, username')
+    .or(`username.ilike.%${needle}%,display_name.ilike.%${needle}%`)
+    .limit(1)
+    .maybeSingle();
+  if (!target) return res.status(404).json({ error: 'No existe ese jugador' });
+  if (target.id === user.id) return res.status(400).json({ error: 'No puedes añadirte a ti mismo' });
+
+  const { data: mine, error } = await supabaseAdmin
+    .from('friendships')
+    .upsert(
+      { requester: user.id, addressee: target.id, status: 'pending', updated_at: new Date().toISOString() },
+      { onConflict: 'requester,addressee' }
+    )
+    .select('id')
+    .single();
+  if (error) return res.status(400).json({ error: error.message });
+
+  res.status(201).json({ id: mine?.id, name: target.display_name || target.username });
+});
+
+app.post('/api/friends/respond', async (req, res) => {
+  const user = await verifyBearerUser(req);
+  if (!user) return res.status(401).json({ error: 'Token inválido o no autenticado' });
+
+  const id = String(req.body?.id || '');
+  const accept = Boolean(req.body?.accept);
+  if (!id) return res.status(400).json({ error: 'Falta la solicitud' });
+
+  const { data: row } = await supabaseAdmin
+    .from('friendships')
+    .select('id, addressee, status')
+    .eq('id', id)
+    .maybeSingle();
+  if (!row || row.addressee !== user.id) {
+    return res.status(404).json({ error: 'Solicitud no encontrada' });
+  }
+
+  if (!accept) {
+    const { error } = await supabaseAdmin.from('friendships').delete().eq('id', id);
+    if (error) return res.status(400).json({ error: error.message });
+    return res.json({ ok: true });
+  }
+
+  const { error } = await supabaseAdmin
+    .from('friendships')
+    .update({ status: 'accepted', updated_at: new Date().toISOString() })
+    .eq('id', id);
+  if (error) return res.status(400).json({ error: error.message });
+  res.json({ ok: true });
+});
+
+app.delete('/api/friends/:id', async (req, res) => {
+  const user = await verifyBearerUser(req);
+  if (!user) return res.status(401).json({ error: 'Token inválido o no autenticado' });
+
+  const { data: row } = await supabaseAdmin
+    .from('friendships')
+    .select('id, requester, addressee')
+    .eq('id', req.params.id)
+    .maybeSingle();
+  if (!row || (row.requester !== user.id && row.addressee !== user.id)) {
+    return res.status(404).json({ error: 'Amistad no encontrada' });
+  }
+
+  const { error } = await supabaseAdmin.from('friendships').delete().eq('id', row.id);
+  if (error) return res.status(400).json({ error: error.message });
+  res.json({ ok: true });
+});
+
+// ----------------------------------------------------------------------------
+// CHAT: GLOBAL Y DE CLAN
+// ----------------------------------------------------------------------------
+app.get('/api/chat', async (req, res) => {
+  const user = await verifyBearerUser(req);
+  if (!user) return res.status(401).json({ error: 'Token inválido o no autenticado' });
+
+  const scope = req.query.scope === 'clan' ? 'clan' : 'global';
+  const limit = Math.max(10, Math.min(100, Number(req.query.limit) || 50));
+
+  let query = supabaseAdmin
+    .from('chat_messages')
+    .select('id, scope, author_name, body, created_at')
+    .eq('scope', scope)
+    .order('created_at', { ascending: false })
+    .limit(limit);
+
+  if (scope === 'clan') {
+    const { data: prof } = await supabaseAdmin
+      .from('profiles')
+      .select('active_clan_id')
+      .eq('id', user.id)
+      .single();
+    if (!prof?.active_clan_id) return res.json({ messages: [] });
+    query = query.eq('clan_id', prof.active_clan_id);
+  }
+
+  const { data, error } = await query;
+  if (error) return res.status(400).json({ error: error.message });
+  res.json({ messages: (data || []).slice().reverse() });
+});
+
+app.post('/api/chat', async (req, res) => {
+  const user = await verifyBearerUser(req);
+  if (!user) return res.status(401).json({ error: 'Token inválido o no autenticado' });
+  if (!rateLimit(`chat:${user.id}`, 20, 60_000)) {
+    return res.status(429).json({ error: 'Escribes muy rápido, espera unos segundos' });
+  }
+
+  const body = sanitizeText(req.body?.body, 200, '').trim();
+  if (!body) return res.status(400).json({ error: 'Mensaje vacío' });
+  const scope = req.body?.scope === 'clan' ? 'clan' : 'global';
+
+  const { data: prof } = await supabaseAdmin
+    .from('profiles')
+    .select('display_name, username, active_clan_id')
+    .eq('id', user.id)
+    .single();
+
+  let clanId = null;
+  if (scope === 'clan') {
+    if (!prof?.active_clan_id) return res.status(400).json({ error: 'No estás en ningún clan' });
+    clanId = prof.active_clan_id;
+  }
+
+  const { data, error } = await supabaseAdmin
+    .from('chat_messages')
+    .insert({
+      scope,
+      clan_id: clanId,
+      author_id: user.id,
+      author_name: prof?.display_name || prof?.username || 'Operador',
+      body,
+    })
+    .select('id, scope, author_name, body, created_at')
+    .single();
+  if (error) return res.status(400).json({ error: error.message });
+  res.status(201).json({ message: data });
+});
+
+// ----------------------------------------------------------------------------
 // WEBSOCKET MULTIJUGADOR AUTORITATIVO
 // ----------------------------------------------------------------------------
 const server = http.createServer(app);
@@ -860,6 +1145,7 @@ wss.on('connection', (ws, req) => {
       let profileClanId = null;
       let profileClanTag = null;
       let profileIsAdmin = false;
+      let profileSkin = null;
       if (supabaseAdmin && typeof msg.accessToken === 'string' && msg.accessToken.length > 20) {
         try {
           const { data } = await supabaseAdmin.auth.getUser(msg.accessToken);
@@ -867,7 +1153,7 @@ wss.on('connection', (ws, req) => {
             verifiedUserId = data.user.id;
             const { data: prof } = await supabaseAdmin
               .from('profiles')
-              .select('display_name, active_clan_id, is_admin, clan:clans(tag)')
+              .select('display_name, active_clan_id, is_admin, cosmetics, clan:clans(tag)')
               .eq('id', verifiedUserId)
               .single();
             if (prof) {
@@ -875,6 +1161,7 @@ wss.on('connection', (ws, req) => {
               profileClanId = prof.active_clan_id;
               profileClanTag = prof.clan?.tag || null;
               profileIsAdmin = Boolean(prof.is_admin);
+              profileSkin = prof.cosmetics || null;
             }
           }
         } catch {
@@ -893,6 +1180,14 @@ wss.on('connection', (ws, req) => {
       currentRoomId = room.id;
       const team = pickBalancedTeam(room, msg.team);
       const sp = getSpawnForTeam(room, team);
+
+      // La skin guardada en la cuenta manda sobre la que manda el cliente
+      let joinCosmetics = msg.cosmetics;
+      if (profileSkin && typeof profileSkin === 'object') {
+        const teamSkin =
+          profileSkin.ct || profileSkin.t ? profileSkin[team] ?? null : profileSkin;
+        if (teamSkin) joinCosmetics = teamSkin;
+      }
       const player = {
         clientId,
         userId: verifiedUserId,
@@ -919,7 +1214,7 @@ wss.on('connection', (ws, req) => {
         heistCash: 0,
         heistsCompleted: 0,
         vehicleId: null,
-        cosmetics: sanitizeCosmetics(msg.cosmetics, team),
+        cosmetics: sanitizeCosmetics(joinCosmetics, team),
         lastShotMs: 0,
         respawnAtMs: 0,
         nextHeistAtMs: 0,
@@ -1309,6 +1604,7 @@ setInterval(() => {
       hp: p.hp,
       alive: p.alive,
       vehicleId: p.vehicleId,
+      cosmetics: p.cosmetics,
     }));
 
     const snapshotVehicles = Array.from(room.vehicles.values());
