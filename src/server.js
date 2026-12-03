@@ -1261,6 +1261,46 @@ wss.on('connection', (ws, req) => {
         player.criminalPhase = msg.criminalPhase;
       }
 
+      // Respaldo: el cliente dice en qué vehículo va, así los demás lo ven montado
+      if (typeof msg.vehicleId === 'number' && Number.isInteger(msg.vehicleId)) {
+        if (msg.vehicleId === -1) {
+          if (player.vehicleId !== null) detachPlayerFromAnyVehicle(room, clientId);
+        } else {
+          let ownVeh = room.vehicles.get(msg.vehicleId);
+          if (!ownVeh && msg.vehicle && typeof msg.vehicle === 'object') {
+            ownVeh = {
+              id: msg.vehicleId,
+              kind: sanitizeText(msg.vehicle.kind, 24, 'police_car'),
+              x: clampNum(msg.vehicle.x, -320, 320, player.x),
+              y: clampNum(msg.vehicle.y, -5, 240, player.y),
+              z: clampNum(msg.vehicle.z, -320, 320, player.z),
+              yaw: clampNum(msg.vehicle.yaw, -100, 100, 0),
+              pitch: 0,
+              roll: 0,
+              speed: 0,
+              hp: 400,
+              maxHp: 400,
+              driverId: null,
+              sirenActive: false,
+            };
+            room.vehicles.set(msg.vehicleId, ownVeh);
+          }
+          if (ownVeh && (!ownVeh.driverId || ownVeh.driverId === clientId)) {
+            if (player.vehicleId !== msg.vehicleId) {
+              detachPlayerFromAnyVehicle(room, clientId);
+              ownVeh.driverId = clientId;
+              player.vehicleId = msg.vehicleId;
+              broadcastRoom(room, {
+                type: 'vehicle_seat',
+                vehicleId: msg.vehicleId,
+                driverId: clientId,
+                vehicle: ownVeh,
+              });
+            }
+          }
+        }
+      }
+
       if (msg.vehicle && typeof msg.vehicle === 'object' && player.vehicleId !== null) {
         const veh = room.vehicles.get(player.vehicleId);
         if (veh && veh.driverId === clientId) {
