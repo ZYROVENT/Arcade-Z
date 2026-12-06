@@ -11,10 +11,22 @@ dotenv.config();
 const PORT = Number(process.env.PORT) || 10000;
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim();
 const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || 'http://localhost:3000')
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || 'http://localhost:3000,https://kestrel-protocol-sigma.vercel.app')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
+
+function isOriginAllowed(origin) {
+  if (!origin) return true;
+  if (ALLOWED_ORIGINS.includes('*') || ALLOWED_ORIGINS.includes(origin)) return true;
+  try {
+    const u = new URL(origin);
+    if (u.protocol === 'https:' && u.hostname.endsWith('.vercel.app')) return true;
+  } catch {
+    // ignore invalid origin URL
+  }
+  return false;
+}
 
 // ----------------------------------------------------------------------------
 // LÍMITES AUTORITATIVOS (los decide el servidor, nunca el cliente)
@@ -255,8 +267,7 @@ app.use(express.json({ limit: '512kb' }));
 app.use(
   cors({
     origin(origin, cb) {
-      if (!origin) return cb(null, true);
-      return cb(null, ALLOWED_ORIGINS.includes(origin));
+      return cb(null, isOriginAllowed(origin));
     },
     methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization'],
@@ -267,7 +278,7 @@ app.use(
 // Rechazo limpio (403 JSON) en vez de un 500 del middleware de CORS
 app.use((req, res, next) => {
   const origin = req.headers.origin;
-  if (origin && ALLOWED_ORIGINS.length > 0 && !ALLOWED_ORIGINS.includes(origin)) {
+  if (!isOriginAllowed(origin)) {
     return res.status(403).json({ error: 'Origen no autorizado' });
   }
   next();
@@ -742,6 +753,11 @@ app.post('/api/clans', async (req, res) => {
     return res.status(429).json({ error: 'Espera un momento antes de crear otro clan' });
   }
 
+  const captcha = verifyClanCaptcha(req.body?.captchaId, req.body?.captchaAnswer);
+  if (!captcha.ok) {
+    return res.status(400).json({ error: captcha.error, captcha: true });
+  }
+
   const name = sanitizeText(req.body?.name, 32, '').trim();
   const tag = String(req.body?.tag || '').toUpperCase().trim();
   const color = /^#[0-9A-Fa-f]{6}$/.test(String(req.body?.color || ''))
@@ -789,10 +805,18 @@ app.get('/api/clans/members', async (req, res) => {
 
   const { data: prof } = await supabaseAdmin
     .from('profiles')
-    .select('active_clan_id')
+    .select('active_clan_id, clan_role')
     .eq('id', user.id)
     .single();
-  if (!prof?.active_clan_id) return res.json({ members: [] });
+  if (!prof?.active_clan_id) {
+    return res.json({ members: [], clan: null, me: { role: null } });
+  }
+
+  const { data: clan } = await supabaseAdmin
+    .from('clans')
+    .select('id, name, tag, color, faction, members_count, bank_cash')
+    .eq('id', prof.active_clan_id)
+    .maybeSingle();
 
   const { data: rows } = await supabaseAdmin
     .from('clan_members')
@@ -807,16 +831,316 @@ app.get('/api/clans/members', async (req, res) => {
   const byId = new Map((profs || []).map((p) => [p.id, p]));
 
   res.json({
+    clan: clan || null,
+    me: { userId: user.id, role: prof.clan_role || 'member' },
     members: (rows || []).map((r) => ({
       userId: r.user_id,
       role: r.role,
       joinedAt: r.joined_at,
       contributed: Number(r.contributed_cash || 0),
+      isMe: r.user_id === user.id,
       name: byId.get(r.user_id)?.display_name || byId.get(r.user_id)?.username || 'Operador',
       level: byId.get(r.user_id)?.level ?? 1,
       wins: byId.get(r.user_id)?.wins ?? 0,
     })),
   });
+});
+
+// ----------------------------------------------------------------------------
+// CLANES: CAPTCHA DE CREACIÓN
+// ----------------------------------------------------------------------------
+const clanCaptchas = new Map(); // id -> { code, expires, tries }
+const CAPTCHA_TTL_MS = 5 * 60_000;
+const CAPTCHA_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function purgeCaptchas() {
+  const now = Date.now();
+  for (const [id, item] of clanCaptchas) {
+    if (item.expires <= now) clanCaptchas.delete(id);
+  }
+}
+
+function captchaSvg(code) {
+  const chars = code
+    .split('')
+    .map((ch, i) => {
+      const x = 16 + i * 26;
+      const y = 34 + (i % 2 === 0 ? 2 : -2);
+      const rot = (Math.random() * 18 - 9).toFixed(1);
+      return `<text x="${x}" y="${y}" transform="rotate(${rot} ${x} 28)" fill="#E2E8F0" font-size="23" font-family="monospace" font-weight="700">${ch}</text>`;
+    })
+    .join('');
+  const noise = Array.from({ length: 4 }, () => {
+    const y1 = Math.floor(Math.random() * 52);
+    const y2 = Math.floor(Math.random() * 52);
+    const color = Math.random() > 0.5 ? '#38BDF8' : '#F43F5E';
+    return `<line x1="0" y1="${y1}" x2="160" y2="${y2}" stroke="${color}" stroke-opacity="0.35" stroke-width="1.2"/>`;
+  }).join('');
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="52" viewBox="0 0 160 52"><rect width="160" height="52" fill="#0b1018"/>${noise}${chars}</svg>`;
+}
+
+app.get('/api/clans/captcha', (req, res) => {
+  purgeCaptchas();
+  if (clanCaptchas.size > 2000) clanCaptchas.clear();
+  const id = `cap_${Math.random().toString(36).slice(2, 12)}`;
+  let code = '';
+  for (let i = 0; i < 5; i++) {
+    code += CAPTCHA_ALPHABET[Math.floor(Math.random() * CAPTCHA_ALPHABET.length)];
+  }
+  clanCaptchas.set(id, { code, expires: Date.now() + CAPTCHA_TTL_MS, tries: 0 });
+  res.json({ id, svg: captchaSvg(code), expiresIn: CAPTCHA_TTL_MS / 1000 });
+});
+
+function verifyClanCaptcha(id, answer) {
+  purgeCaptchas();
+  const item = typeof id === 'string' ? clanCaptchas.get(id) : null;
+  if (!item) return { ok: false, error: 'El captcha caducó: pide uno nuevo' };
+  item.tries += 1;
+  const normalized = String(answer || '').trim().toUpperCase();
+  if (item.code !== normalized) {
+    if (item.tries >= 4) clanCaptchas.delete(id);
+    return { ok: false, error: 'El captcha no coincide: inténtalo otra vez' };
+  }
+  clanCaptchas.delete(id);
+  return { ok: true };
+}
+
+// ----------------------------------------------------------------------------
+// CLANES: ADMINISTRACIÓN (editar, expulsar, roles, transferir, disolver, salir)
+// ----------------------------------------------------------------------------
+async function currentClanMembership(userId) {
+  const { data } = await supabaseAdmin
+    .from('clan_members')
+    .select('clan_id, role')
+    .eq('user_id', userId)
+    .maybeSingle();
+  return { clanId: data?.clan_id || null, role: data?.role || null };
+}
+
+async function clearMemberProfile(userId) {
+  await supabaseAdmin
+    .from('profiles')
+    .update({ active_clan_id: null, clan_role: null })
+    .eq('id', userId);
+}
+
+app.patch('/api/clans', async (req, res) => {
+  const user = await verifyBearerUser(req);
+  if (!user) return res.status(401).json({ error: 'Token inválido o no autenticado' });
+
+  const membership = await currentClanMembership(user.id);
+  if (!membership.clanId) return res.status(400).json({ error: 'No estás en ningún clan' });
+  if (membership.role !== 'leader') {
+    return res.status(403).json({ error: 'Solo el líder puede editar el clan' });
+  }
+
+  const patch = {};
+  const name = sanitizeText(req.body?.name, 32, '').trim();
+  if (name) {
+    if (name.length < 2) return res.status(400).json({ error: 'El nombre necesita al menos 2 letras' });
+    patch.name = name;
+  }
+  if (/^#[0-9A-Fa-f]{6}$/.test(String(req.body?.color || ''))) {
+    patch.color = String(req.body.color).toUpperCase();
+  }
+  const tag = String(req.body?.tag || '').toUpperCase().trim();
+  if (tag) {
+    if (!/^[A-Z0-9]{2,4}$/.test(tag)) {
+      return res.status(400).json({ error: 'La etiqueta debe tener 2-4 letras o números' });
+    }
+    const { data: taken } = await supabaseAdmin
+      .from('clans')
+      .select('id')
+      .eq('tag', tag)
+      .neq('id', membership.clanId)
+      .maybeSingle();
+    if (taken) return res.status(400).json({ error: 'Esa etiqueta ya está en uso' });
+    patch.tag = tag;
+  }
+
+  if (Object.keys(patch).length === 0) {
+    return res.status(400).json({ error: 'Nada que actualizar' });
+  }
+
+  const { data: clan, error } = await supabaseAdmin
+    .from('clans')
+    .update(patch)
+    .eq('id', membership.clanId)
+    .select('id, name, tag, color, faction')
+    .single();
+  if (error) return res.status(400).json({ error: error.message });
+  res.json({ clan });
+});
+
+app.post('/api/clans/kick', async (req, res) => {
+  const user = await verifyBearerUser(req);
+  if (!user) return res.status(401).json({ error: 'Token inválido o no autenticado' });
+
+  const membership = await currentClanMembership(user.id);
+  if (!membership.clanId) return res.status(400).json({ error: 'No estás en ningún clan' });
+  if (membership.role !== 'leader' && membership.role !== 'officer') {
+    return res.status(403).json({ error: 'Solo el líder o los oficiales pueden expulsar' });
+  }
+
+  const targetId = String(req.body?.userId || '');
+  if (!targetId || targetId === user.id) {
+    return res.status(400).json({ error: 'No puedes expulsarte a ti mismo' });
+  }
+
+  const { data: target } = await supabaseAdmin
+    .from('clan_members')
+    .select('role')
+    .eq('clan_id', membership.clanId)
+    .eq('user_id', targetId)
+    .maybeSingle();
+  if (!target) return res.status(404).json({ error: 'Ese jugador no está en el clan' });
+  if (target.role === 'leader') return res.status(403).json({ error: 'No puedes expulsar al líder' });
+  if (membership.role === 'officer' && target.role === 'officer') {
+    return res.status(403).json({ error: 'Un oficial no puede expulsar a otro oficial' });
+  }
+
+  await supabaseAdmin
+    .from('clan_members')
+    .delete()
+    .eq('clan_id', membership.clanId)
+    .eq('user_id', targetId);
+  await clearMemberProfile(targetId);
+
+  const { count } = await supabaseAdmin
+    .from('clan_members')
+    .select('*', { count: 'exact', head: true })
+    .eq('clan_id', membership.clanId);
+  await supabaseAdmin.from('clans').update({ members_count: count || 0 }).eq('id', membership.clanId);
+
+  res.json({ ok: true });
+});
+
+app.post('/api/clans/role', async (req, res) => {
+  const user = await verifyBearerUser(req);
+  if (!user) return res.status(401).json({ error: 'Token inválido o no autenticado' });
+
+  const membership = await currentClanMembership(user.id);
+  if (membership.role !== 'leader') {
+    return res.status(403).json({ error: 'Solo el líder puede cambiar roles' });
+  }
+
+  const targetId = String(req.body?.userId || '');
+  const role = req.body?.role === 'officer' ? 'officer' : 'member';
+  if (!targetId || targetId === user.id) {
+    return res.status(400).json({ error: 'Elige a otro miembro' });
+  }
+
+  const { data: target } = await supabaseAdmin
+    .from('clan_members')
+    .select('role')
+    .eq('clan_id', membership.clanId)
+    .eq('user_id', targetId)
+    .maybeSingle();
+  if (!target) return res.status(404).json({ error: 'Ese jugador no está en el clan' });
+  if (target.role === 'leader') return res.status(400).json({ error: 'El líder no cambia de rol' });
+
+  await supabaseAdmin
+    .from('clan_members')
+    .update({ role })
+    .eq('clan_id', membership.clanId)
+    .eq('user_id', targetId);
+  await supabaseAdmin.from('profiles').update({ clan_role: role }).eq('id', targetId);
+
+  res.json({ ok: true, role });
+});
+
+app.post('/api/clans/transfer', async (req, res) => {
+  const user = await verifyBearerUser(req);
+  if (!user) return res.status(401).json({ error: 'Token inválido o no autenticado' });
+
+  const membership = await currentClanMembership(user.id);
+  if (membership.role !== 'leader') {
+    return res.status(403).json({ error: 'Solo el líder puede transferir el clan' });
+  }
+
+  const targetId = String(req.body?.userId || '');
+  if (!targetId || targetId === user.id) {
+    return res.status(400).json({ error: 'Elige a otro miembro' });
+  }
+
+  const { data: target } = await supabaseAdmin
+    .from('clan_members')
+    .select('role')
+    .eq('clan_id', membership.clanId)
+    .eq('user_id', targetId)
+    .maybeSingle();
+  if (!target) return res.status(404).json({ error: 'Ese jugador no está en el clan' });
+
+  await supabaseAdmin
+    .from('clan_members')
+    .update({ role: 'officer' })
+    .eq('clan_id', membership.clanId)
+    .eq('user_id', user.id);
+  await supabaseAdmin
+    .from('clan_members')
+    .update({ role: 'leader' })
+    .eq('clan_id', membership.clanId)
+    .eq('user_id', targetId);
+  await supabaseAdmin.from('profiles').update({ clan_role: 'officer' }).eq('id', user.id);
+  await supabaseAdmin.from('profiles').update({ clan_role: 'leader' }).eq('id', targetId);
+  await supabaseAdmin
+    .from('clans')
+    .update({ owner_id: targetId })
+    .eq('id', membership.clanId);
+
+  res.json({ ok: true });
+});
+
+app.post('/api/clans/leave', async (req, res) => {
+  const user = await verifyBearerUser(req);
+  if (!user) return res.status(401).json({ error: 'Token inválido o no autenticado' });
+
+  const membership = await currentClanMembership(user.id);
+  if (!membership.clanId) return res.status(400).json({ error: 'No estás en ningún clan' });
+  if (membership.role === 'leader') {
+    return res.status(400).json({
+      error: 'Eres el líder: transfiere el clan o disuélvelo para salir',
+    });
+  }
+
+  await supabaseAdmin
+    .from('clan_members')
+    .delete()
+    .eq('clan_id', membership.clanId)
+    .eq('user_id', user.id);
+  await clearMemberProfile(user.id);
+
+  const { count } = await supabaseAdmin
+    .from('clan_members')
+    .select('*', { count: 'exact', head: true })
+    .eq('clan_id', membership.clanId);
+  await supabaseAdmin.from('clans').update({ members_count: count || 0 }).eq('id', membership.clanId);
+
+  res.json({ ok: true });
+});
+
+app.delete('/api/clans', async (req, res) => {
+  const user = await verifyBearerUser(req);
+  if (!user) return res.status(401).json({ error: 'Token inválido o no autenticado' });
+
+  const membership = await currentClanMembership(user.id);
+  if (!membership.clanId) return res.status(400).json({ error: 'No estás en ningún clan' });
+  if (membership.role !== 'leader') {
+    return res.status(403).json({ error: 'Solo el líder puede disolver el clan' });
+  }
+
+  const clanId = membership.clanId;
+  const { data: rows } = await supabaseAdmin
+    .from('clan_members')
+    .select('user_id')
+    .eq('clan_id', clanId);
+  await supabaseAdmin.from('clan_members').delete().eq('clan_id', clanId);
+  await supabaseAdmin.from('clans').delete().eq('id', clanId);
+  for (const row of rows || []) {
+    await clearMemberProfile(row.user_id);
+  }
+
+  res.json({ ok: true });
 });
 
 // ----------------------------------------------------------------------------
@@ -1102,7 +1426,7 @@ function detachPlayerFromAnyVehicle(room, clientId) {
 wss.on('connection', (ws, req) => {
   // Validar Origin en upgrade WS si ALLOWED_ORIGINS está configurado
   const origin = req.headers.origin;
-  if (origin && ALLOWED_ORIGINS.length > 0 && !ALLOWED_ORIGINS.includes(origin)) {
+  if (!isOriginAllowed(origin)) {
     ws.close(1008, 'Origen no permitido');
     return;
   }
